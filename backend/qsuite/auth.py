@@ -18,6 +18,7 @@ import pyotp
 from .config import Settings
 from .db import Database
 from .permissions import resolve
+from .totp import authenticator, matching_counter, debug as debug_totp
 
 HASHER = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=2, type=Type.ID)
 DUMMY = HASHER.hash(secrets.token_urlsafe(32))
@@ -106,18 +107,21 @@ class Auth:
         return dict(row)
 
     def _second_factor(self, user: dict, value: str):
-        if len(value) > 128:
+        if not isinstance(value, str) or len(value) > 128:
             return False
-        totp = pyotp.TOTP(self.cipher.decrypt(user["totp"].encode()).decode())
-        current = int(time.time()) // 30
-        for counter in range(current - 1, current + 2):
-            if hmac.compare_digest(totp.at(counter * 30), value):
-                with self.db.connect() as c:
-                    update = c.execute(
-                        "UPDATE users SET totp_last=? WHERE id=? AND totp_last<?",
-                        (counter, user["id"], counter),
-                    )
-                    return update.rowcount == 1
+        secret = self.cipher.decrypt(user["totp"].encode()).decode()
+        totp, now = authenticator(secret), int(time.time())
+        counter = matching_counter(totp, value, now)
+        if counter is not None:
+            with self.db.connect() as c:
+                update = c.execute(
+                    "UPDATE users SET totp_last=? WHERE id=? AND totp=? AND totp_last<?",
+                    (counter, user["id"], user["totp"], counter),
+                )
+                accepted = update.rowcount == 1
+            debug_totp("authentication", totp, now, secret, "accepted" if accepted else "replay")
+            return accepted
+        debug_totp("authentication", totp, now, secret, "no_totp_match")
         with self.db.connect() as c:
             update = c.execute(
                 "UPDATE recovery SET used=1 WHERE user_id=? AND code_hash=? AND used=0",
@@ -130,8 +134,8 @@ class Auth:
         token, csrf, now = secrets.token_urlsafe(32), secrets.token_urlsafe(32), int(time.time())
         with self.db.connect() as c:
             c.execute("BEGIN IMMEDIATE")
-            current = c.execute("SELECT password,enabled,expires FROM users WHERE id=?", (user["id"],)).fetchone()
-            if not current or current["password"] != user["password"] or not current["enabled"] or current["expires"] and current["expires"] <= now:
+            current = c.execute("SELECT password,totp,enabled,expires FROM users WHERE id=?", (user["id"],)).fetchone()
+            if not current or current["password"] != user["password"] or current["totp"] != user["totp"] or not current["enabled"] or current["expires"] and current["expires"] <= now:
                 raise AuthError("credentials changed; sign in again")
             # Bound session count; session ID is never derived from a client-provided cookie.
             c.execute(
@@ -227,16 +231,29 @@ class Auth:
         self.fresh(session)
         if session["mfa"]:
             raise AuthError("2FA already enabled")
-        secret = pyotp.random_base32()
         with self.db.connect() as c:
-            c.execute(
-                "UPDATE users SET totp_pending=? WHERE id=?",
-                (self.cipher.encrypt(secret.encode()).decode(), session["user_id"]),
-            )
-        return pyotp.TOTP(secret).provisioning_uri(session["username"], issuer_name="QSuite")
+            c.execute("BEGIN IMMEDIATE")
+            user = c.execute("SELECT totp,totp_pending FROM users WHERE id=?", (session["user_id"],)).fetchone()
+            if not user or user["totp"]:
+                raise AuthError("2FA already enabled")
+            # Retries, multiple tabs and concurrent requests must show the same
+            # enrollment. Do not silently invalidate a URI already imported.
+            if user["totp_pending"]:
+                secret = self.cipher.decrypt(user["totp_pending"].encode()).decode()
+            else:
+                secret = pyotp.random_base32()
+                c.execute(
+                    "UPDATE users SET totp_pending=? WHERE id=?",
+                    (self.cipher.encrypt(secret.encode()).decode(), session["user_id"]),
+                )
+        totp = authenticator(secret)
+        uri = totp.provisioning_uri(session["username"], issuer_name="QSuite")
+        debug_totp("enrollment", pyotp.parse_uri(uri), int(time.time()), secret, "issued")
+        return uri
 
     def confirm_enrollment(self, session: dict, otp: str):
         self.fresh(session)
+        self.allow_attempt("totp-enrollment:" + str(session["user_id"]))
         with self.db.connect() as c:
             c.execute("BEGIN IMMEDIATE")
             user = c.execute(
@@ -245,12 +262,15 @@ class Auth:
             if not user or not user["totp_pending"] or user["totp"]:
                 raise AuthError("no pending enrollment")
             secret = self.cipher.decrypt(user["totp_pending"].encode()).decode()
-            if not pyotp.TOTP(secret).verify(otp, valid_window=0):
+            totp, now = authenticator(secret), int(time.time())
+            counter = matching_counter(totp, otp, now)
+            debug_totp("confirmation", totp, now, secret, "accepted" if counter is not None else "rejected")
+            if counter is None:
                 raise AuthError("invalid code")
             codes = [secrets.token_hex(12) for _ in range(10)]
             c.execute(
                 "UPDATE users SET totp=totp_pending,totp_pending=NULL,totp_last=? WHERE id=?",
-                (int(time.time()) // 30, session["user_id"]),
+                (counter, session["user_id"]),
             )
             c.executemany(
                 "INSERT INTO recovery(user_id,code_hash) VALUES(?,?)",

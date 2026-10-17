@@ -23,6 +23,7 @@ Start with **Installation → Getting started → Access modes**. Commands marke
 | [Upgrading](upgrading.md) | Snapshots, migration, restart and rollback |
 | [Uninstall](uninstall.md) | Remove software while preserving state |
 | [Troubleshooting](troubleshooting.md) | Common symptoms and diagnostics |
+| [TOTP / 2FA](totp.md) | Enrollment, replay protection and safe diagnostics |
 | [Security](security.md) | Threat model and defensive controls |
 | [Development](development.md) | Local environment, tests and packaging |
 | [Release readiness](release-readiness.md) | Evidence and publication blockers |

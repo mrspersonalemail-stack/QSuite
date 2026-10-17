@@ -1,3 +1,13 @@
+# Unreleased
+
+- Keep TOTP pending enrollment stable across retries/tabs; share one setup UI.
+- Verify enrollment and authentication with explicit SHA-1/6-digit/30-second
+  parameters and ±1 step, preserving exact-counter replay and recovery protection.
+- Bound confirmation attempts and prevent stale/concurrent MFA state from
+  replacing an enrollment or bypassing a login factor.
+- Add opt-in secret-safe TOTP diagnostics and RFC/enrollment regression tests.
+  See [TOTP troubleshooting](docs/totp.md).
+
 # QSuite 1.1.0 — 17 October 2026
 
 - Optional QSecurity VPN/proxy firewall add-on, disabled by default. Reviewed

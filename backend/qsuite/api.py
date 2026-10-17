@@ -782,6 +782,9 @@ def create_app(settings: Settings, key: bytes, *, broker=helper_request, news_tr
 
 
 def main():
+    from .totp import configure_debug
+
+    configure_debug()
     settings = load()
     if os.geteuid() == 0:
         raise SystemExit("agent must not run as root")

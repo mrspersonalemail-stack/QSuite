@@ -24,6 +24,48 @@ function card(title) { const n=el("article",undefined,"card"); n.append(append(e
 function row(label,value,css) {return append(el("div",undefined,"row"),el("span",label,"muted"),el("b",value,css));}
 function table(columns,rows) {const wrap=el("div",undefined,"table-wrap"),t=el("table"),head=el("thead"),tr=el("tr");columns.forEach(c=>tr.append(el("th",c)));head.append(tr);t.append(head);const b=el("tbody");rows.forEach(values=>{const r=el("tr");values.forEach(v=>r.append(el("td",v==null?"Unknown":String(v))));b.append(r);});t.append(b);wrap.append(t);if(!rows.length)wrap.append(el("div","No records available.","empty"));return wrap;}
 function button(text,handler,permission) {const b=el("button",text,"quiet");b.disabled=permission&&!can(permission);b.addEventListener("click",()=>Promise.resolve(handler()).catch(e=>notice(e.message)));return b;}
+function totpEnrollment(root) {
+  const enroll = button("Enroll TOTP 2FA", async () => {
+    // Disable before reauthentication too: one setup card and one in-flight request.
+    if (enroll.disabled) return;
+    enroll.disabled = true;
+    try {
+      await fresh();
+      const result = await api("auth/totp/enroll", "POST", {}), box = card("Add QSuite to your authenticator");
+      const input = el("input"), label = el("label", "6-digit code"), form = el("form"), confirm = el("button", "Confirm enrollment");
+      input.type = "text"; input.inputMode = "numeric"; input.autocomplete = "one-time-code";
+      input.minLength = input.maxLength = 6; input.pattern = "[0-9]{6}"; input.required = true;
+      confirm.type = "submit"; label.append(input); form.append(label, confirm);
+      box.append(el("pre", result.uri), el("p", "Treat this setup URI as secret. Reopening setup keeps the same key until confirmed.", "muted"), form);
+      root.append(box);
+      form.onsubmit = async event => {
+        event.preventDefault();
+        if (confirm.disabled) return;
+        confirm.disabled = true;
+        try {
+          const data = await api("auth/totp/confirm", "POST", {otp: input.value});
+          input.value = "";
+          box.replaceChildren(el("h2", "Save recovery codes now"), el("pre", data.recovery_codes.join("\n")),
+            el("p", "Each code works once. Store these privately outside this server.", "callout"));
+          // The confirmation code is already used; wait for a new code before reauthenticating.
+          box.append(el("p", "For your next sign-in or identity check, wait for the next authenticator code.", "fine"));
+          box.append(button("Recovery codes saved · Continue", () => showShell()));
+          actor = await api("auth/me");
+          notice("2FA enabled. Save your recovery codes before navigating away.", "success");
+        } catch (error) {
+          notice(error.message, "error");
+        } finally {
+          confirm.disabled = false;
+        }
+      };
+      input.focus();
+    } catch (error) {
+      enroll.disabled = false;
+      throw error;
+    }
+  });
+  root.append(enroll);
+}
 async function fresh() { return new Promise((resolve,reject)=> { const dialog=$("#reauth"),form=$("#reauth-form"); form.reset();$("#reauth-error").textContent="";dialog.showModal();const cancel=()=>{form.reset();dialog.close();reject(new Error("Operation cancelled"));};$("#reauth-cancel").onclick=cancel;dialog.oncancel=(e)=>{e.preventDefault();cancel();};form.onsubmit=async e=>{e.preventDefault();const d=new FormData(form);try{await api("auth/reauthenticate","POST",{password:d.get("password"),otp:d.get("otp")||null});form.reset();dialog.close();resolve();}catch(error){$("#reauth-error").textContent=error.message;}};}); }
 async function operation(path,target="",reauth=false) { if(reauth) await fresh(); const result=await api(path,"POST",{target});notice("Operation queued. Job "+result.job);for(let i=0;i<180;i++){await new Promise(r=>setTimeout(r,2000));const job=await api("jobs/"+result.job);if(!["queued","running"].includes(job.status)){notice("Operation "+job.status+(job.error?": "+job.error:""));const output=el("pre",JSON.stringify(job.result,null,2));$("#content").append(output);return;}}notice("Job still running. Check job "+result.job); }
 function showLogin() {closeTerminal();actor=null;if(typeof selectedPackage!=="undefined")selectedPackage=null;$("#content").replaceChildren();$("#login").hidden=false;$("#shell").hidden=true;if(location.pathname!=="/login")history.replaceState(null,"","/login?next="+encodeURIComponent("/panel/"+current));}
@@ -76,21 +118,7 @@ const pages = {
      } catch (error) { toggle.checked = !wanted; notice(error.message); }
      finally { toggle.disabled = !can("access.change"); }
    });
-   if (!actor.mfa) {
-     n.append(button("Enroll TOTP 2FA", async () => {
-       await fresh();
-       const result = await api("auth/totp/enroll", "POST", {}), box = card("Add this account to your authenticator");
-       box.append(el("pre", result.uri), el("p", "Treat enrollment URI as secret. Recovery codes appear only once.", "muted"));
-       const input = el("input"); input.placeholder = "6-digit code"; input.maxLength = 6;
-       box.append(input, button("Confirm 2FA", async () => {
-         const data = await api("auth/totp/confirm", "POST", {otp: input.value});
-         box.replaceChildren(el("h2", "Save recovery codes now"), el("pre", data.recovery_codes.join("\n")),
-           el("p", "Each code works once. Store outside this server.", "callout"));
-         actor = await api("auth/me");
-       }));
-       n.append(box);
-     }));
-   }
+   if (!actor.mfa) totpEnrollment(n);
    n.append(append(el("div", undefined, "actions"), button("Revoke all my sessions", async () => {
      await fresh(); await api("auth/sessions/revoke", "POST", {}); showLogin();
    })));
