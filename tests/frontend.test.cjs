@@ -77,3 +77,37 @@ test('TOTP setup cancellation permits a retry',async()=>{
   await assert.rejects(enroll.click(),/Operation cancelled/);
   assert.equal(enroll.disabled,false);assert.equal(root.children.length,1);assert.equal(requests.length,0);
 });
+
+// Runs the real terminal page and returns what typing or pasting puts on the socket.
+async function terminalFixture() {
+  const source=fs.readFileSync('backend/qsuite/web/app.js','utf8');
+  const page=source.slice(source.indexOf('\n terminal:async()=>')+1,source.indexOf('\n settings:'));
+  const helpers=source.slice(source.indexOf('\n// The server rejects frames')+1,source.indexOf('\nfunction closeTerminal('));
+  const sent=[];let type,open;
+  class Socket{static OPEN=1;constructor(){this.readyState=1;}send(frame){sent.push(frame);}}
+  const node=()=>({append(){}});
+  const sandbox={TextEncoder,WebSocket:Socket,location:{protocol:'https:',host:'qsuite.test'},
+    window:{Terminal:class{open(){}focus(){}onData(handler){type=handler;}}},
+    api:async path=>path==='settings'?{terminal_enabled:true}:{ticket:'ticket'},fresh:async()=>{},closeTerminal:()=>{},
+    card:node,el:node,button:(text,click)=>{open=click;return node();}};
+  vm.createContext(sandbox);
+  vm.runInContext('var terminalSocket=null,terminalView=null;\n'+helpers+'\nvar pages={'+page+'};',sandbox);
+  await sandbox.pages.terminal();await open();
+  return {sent,type:data=>{sent.length=0;type(data);return sent;}};
+}
+
+test('terminal splits a large paste into frames the server accepts',async()=>{
+  const {type}=await terminalFixture();
+  const size=frame=>Buffer.byteLength(frame);
+  assert.deepEqual(Array.from(type('a'.repeat(4096)),size),[4096]);
+  assert.deepEqual(Array.from(type('a'.repeat(4097)),size),[4096,1]);
+  // Two, three and four byte characters that straddle the limit move whole to the next frame.
+  for(const [char,bytes] of [['\u00e9',2],['\u20ac',3],['\u{1f600}',4]]){
+    const text='a'.repeat(4097-bytes)+char+char.repeat(3000)+'end';
+    const frames=Array.from(type(text),frame=>Buffer.from(frame));
+    assert.ok(frames.every(frame=>frame.length<=4096));
+    assert.equal(frames[0].length,4097-bytes);
+    assert.equal(frames.map(frame=>new TextDecoder('utf-8',{fatal:true}).decode(frame)).join(''),text);
+  }
+  assert.deepEqual(Array.from(type('a'.repeat(4092)+'\u{1f600}'),size),[4096]);
+});
