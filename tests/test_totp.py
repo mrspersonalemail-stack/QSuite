@@ -419,3 +419,37 @@ def test_revoked_session_snapshot_cannot_enroll(app, clock, revocation, method):
             auth.confirm_enrollment(stale, totp.at(clock[0]))
     assert db.rows("SELECT totp,totp_pending,totp_last FROM users WHERE id=?", (stale["user_id"],)) == before
     assert not db.rows("SELECT * FROM recovery WHERE user_id=?", (stale["user_id"],))
+
+
+def test_upgrade_discards_legacy_pending_only_once(app, clock):
+    from qsuite.db import Database
+
+    auth, db = app.state.auth, app.state.db
+    token, _ = auth.login("owner", PASSWORD, None, "LOCAL")
+    actor = auth.session(token)
+    auth.enroll(actor)
+    auth.create_user("confirmed", PASSWORD, "helper")
+    token, _ = auth.login("confirmed", PASSWORD, None, "LOCAL")
+    confirmed_actor = auth.session(token)
+    totp = pyotp.parse_uri(auth.enroll(confirmed_actor))
+    auth.confirm_enrollment(confirmed_actor, totp.at(clock[0]))
+    confirmed = db.rows("SELECT * FROM users WHERE username='confirmed'")
+    recovery = db.rows("SELECT * FROM recovery ORDER BY code_hash")
+    with db.connect() as c:
+        # A 1.1.0 database has schema version 3 and no repair marker.
+        c.execute("DROP TABLE IF EXISTS data_repairs")
+        assert c.execute("PRAGMA user_version").fetchone()[0] == 3
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(lambda _: Database(db.path).initialize(), range(2)))
+    assert pending(app)["totp_pending"] is None
+    assert db.rows("SELECT * FROM users WHERE username='confirmed'") == confirmed
+    assert db.rows("SELECT * FROM recovery ORDER BY code_hash") == recovery
+    uri = auth.enroll(actor)
+    blob = pending(app)["totp_pending"]
+    for _ in range(2):
+        Database(db.path).initialize()
+        assert pending(app)["totp_pending"] == blob
+        assert auth.enroll(actor) == uri
+    with db.connect() as c:
+        assert c.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert [r[0] for r in c.execute("SELECT version FROM migrations ORDER BY version")] == [1, 2, 3]

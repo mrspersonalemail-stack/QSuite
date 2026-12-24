@@ -141,6 +141,15 @@ class Database:
                 c.execute("INSERT INTO migrations VALUES(3,?)", (int(time.time()),))
                 c.execute("PRAGMA user_version=3")
                 c.commit()
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("CREATE TABLE IF NOT EXISTS data_repairs(name TEXT PRIMARY KEY,applied INTEGER NOT NULL)")
+            # Separate repair marker preserves schema version 3 and future migration numbers.
+            applied = c.execute(
+                "INSERT OR IGNORE INTO data_repairs VALUES('totp-pending-1.2.0',?)",
+                (int(time.time()),),
+            )
+            if applied.rowcount:
+                c.execute("UPDATE users SET totp_pending=NULL")
         os.chmod(self.path, 0o600)
 
     def _expand(self, c):

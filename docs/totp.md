@@ -46,8 +46,9 @@ client/server secret mismatch cannot be established without an issuance record;
 never collect a user's setup URI or secret to investigate it.
 
 If an authenticator entry was imported before this fix and still fails, reopen
-setup and replace that QSuite entry using the URI currently shown. The patch
-preserves existing pending and active secrets; it does not reset MFA accounts.
+setup and replace that QSuite entry using the URI currently shown. On the first 1.2.0 startup, legacy pending enrollments are discarded; users who
+were enrolling during the upgrade must scan a new code. Confirmed MFA and recovery
+codes are preserved, and new pending enrollments survive restarts.
 
 ## Safe DEBUG diagnostics
 
