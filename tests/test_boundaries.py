@@ -194,3 +194,23 @@ def test_job_submission_write_lock_keeps_loop_responsive(app, monkeypatch):
     finally:
         release.set()
         thread.join()
+
+
+def test_legacy_adapter_executes_checked_path_with_configured_argv(settings, tmp_path, monkeypatch):
+    import qsuite.helper as helper
+
+    checked = tmp_path / "checked"
+    checked.write_text("unused")
+    configured = tmp_path / "multicall"
+    configured.symlink_to(checked)
+    settings = settings.model_copy(update={"integration": settings.integration.model_copy(update={"legacy_commands": {"doctor": str(configured)}})})
+    seen = []
+    monkeypatch.setattr(helper, "check_root_file", lambda path: seen.append(path))
+    def launch(argv, **kwargs):
+        assert argv[0] == str(configured)
+        assert kwargs["executable"] == str(checked)
+        raise OperationError("launch intercepted")
+    monkeypatch.setattr(helper.subprocess, "Popen", launch)
+    with pytest.raises(OperationError, match="intercepted"):
+        Broker(settings).execute("doctor")
+    assert seen == [checked]

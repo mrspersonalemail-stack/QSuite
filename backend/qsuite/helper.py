@@ -54,10 +54,11 @@ def decode_request(raw: bytes):
     return value["operation"], value.get("target", "")
 
 
-def run(argv: list[str], timeout=10, *, on_output=None):
+def run(argv: list[str], timeout=10, *, on_output=None, executable=None):
     """Drain bounded pipe output; no preexec_fn/fork callbacks in the threaded root broker."""
     child = subprocess.Popen(  # noqa: S603 -- argv comes only from closed operation dispatch
         argv,
+        executable=executable,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,  # noqa: S603 -- closed broker argv
@@ -251,7 +252,8 @@ class Broker:
             legacy = legacy | {"doctor_full": legacy["doctor"]}
         if operation in legacy:
             path = Path(legacy[operation])
-            check_root_file(path.resolve())
+            checked = path.resolve()
+            check_root_file(checked)
             arguments = {
                 "doctor": ["--quick"],
                 "doctor_full": ["--full"],
@@ -267,7 +269,7 @@ class Broker:
                 raise OperationError("legacy parameters are not accepted")
             if operation == "maintenance_on":
                 arguments.append(s.maintenance_message)
-            return run([str(path), *arguments], 900 if operation == "restore_verify" else 120)
+            return run([str(path), *arguments], 900 if operation == "restore_verify" else 120, executable=str(checked))
         if operation == "security.status" and not target:
             from .security import SecurityStore
 
