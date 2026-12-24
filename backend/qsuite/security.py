@@ -528,11 +528,18 @@ def collect_ssh_journal(store: SecurityStore, cursor):
                         next_cursor = entry.get("__CURSOR")
                         if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor:
                             continue
-                        try:
-                            ingest_ssh(store, entry)
-                        except (ValueError, TypeError):
-                            pass
-                        store.set("journal_cursor", next_cursor)
+                        with store.connect() as c:
+                            c.execute("BEGIN IMMEDIATE")
+                            if store.get("journal_cursor", connection=c) != cursor:
+                                # Another observer already advanced this journal stream.
+                                return True
+                            c.execute("SAVEPOINT journal_entry")
+                            try:
+                                ingest_ssh(store, entry, connection=c)
+                            except (ValueError, TypeError):
+                                c.execute("ROLLBACK TO journal_entry")
+                            c.execute("RELEASE journal_entry")
+                            store.set("journal_cursor", next_cursor, connection=c)
                         cursor = next_cursor
                         progressed = True
                 return journal.wait() == 0 or (timed_out.is_set() and progressed)

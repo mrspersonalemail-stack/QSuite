@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import time
@@ -12,7 +13,7 @@ import pytest
 
 from qsuite.config import SecurityPolicy
 from qsuite.protocols import PROTOCOLS, classify_login, correlate, notification
-from qsuite.security import SecurityStore, baseline, ingest_ssh, observe_once, scan
+from qsuite.security import SecurityStore, baseline, collect_ssh_journal, ingest_ssh, observe_once, scan
 
 
 class Journal:
@@ -357,6 +358,91 @@ def test_journal_timeout_is_degraded_only_without_progress(settings, monkeypatch
     assert store.get("journal_degraded") is True
     event, = store.events()["events"]
     assert event["protocol"] == "BLINDSPOT"
+
+
+def test_ssh_event_counter_and_cursor_roll_back_together(settings, monkeypatch):
+    store = SecurityStore(settings)
+    store.initialize()
+    now = int(time.time())
+    source = "192.0.2.7"
+    store.set("failures", {source: {"start": now, "count": 9}})
+    store.set("journal_cursor", "previous")
+    entry = {
+        "_UID": "0", "_COMM": "sshd", "MESSAGE": f"Failed password for fixture from {source} port 1234 ssh2",
+        "__CURSOR": "next", "__REALTIME_TIMESTAMP": str(now * 1_000_000),
+    }
+    output = json.dumps(entry).encode() + b"\n"
+    monkeypatch.setattr("qsuite.security.baseline", lambda settings: None)
+    monkeypatch.setattr(subprocess, "Popen", lambda argv, **kwargs: Journal(output))
+    delivered = []
+
+    def deliver(observer_store):
+        delivered.append(observer_store.get("journal_cursor"))
+
+    monkeypatch.setattr(SecurityStore, "deliver", deliver)
+    with store.connect() as c:
+        c.execute("""
+            CREATE TRIGGER interrupt_cursor BEFORE INSERT ON state WHEN NEW.key = 'journal_cursor'
+            BEGIN SELECT RAISE(ABORT, 'interrupted cursor write'); END
+        """)
+    with pytest.raises(sqlite3.IntegrityError, match="interrupted cursor write"):
+        observe_once(settings)
+    assert store.get("journal_cursor") == "previous"
+    assert store.get("failures")[source]["count"] == 9
+    assert not store.events()["events"] and not store.incidents()["incidents"]
+    assert delivered == []
+    with store.connect() as c:
+        assert c.execute("SELECT count(*) FROM outbox").fetchone()[0] == 0
+        c.execute("DROP TRIGGER interrupt_cursor")
+
+    observe_once(settings)
+    assert store.get("journal_cursor") == "next"
+    assert store.get("failures")[source]["count"] == 10
+    assert [row["protocol"] for row in store.events()["events"]] == ["SIEGE"]
+    assert delivered == ["next"]
+    assert collect_ssh_journal(store, "previous")
+    assert store.get("failures")[source]["count"] == 10
+    with store.connect() as c:
+        assert c.execute("SELECT count(*) FROM outbox").fetchone()[0] == 1
+
+
+def test_journal_skips_invalid_entry_and_keeps_observing(settings, monkeypatch):
+    store = SecurityStore(settings)
+    store.initialize()
+    now = int(time.time())
+    entries = [
+        {
+            "_UID": "0", "_COMM": "sshd", "__CURSOR": str(n), "__REALTIME_TIMESTAMP": str(now * 1_000_000),
+            "MESSAGE": f"message repeated 10 times: [Failed password for fixture from 192.0.2.{n} port 1234 ssh2]",
+        }
+        for n in (1, 2, 3)
+    ]
+    output = b"".join(json.dumps(entry).encode() + b"\n" for entry in entries)
+
+    def ingest(observer_store, entry, *, connection):
+        cursor = entry["__CURSOR"]
+        previous = observer_store.get("journal_cursor", connection=connection)
+        assert previous == {"1": None, "2": "1", "3": "2"}[cursor]
+        ingest_ssh(observer_store, entry, connection=connection)
+        if cursor == "1":
+            raise ValueError("invalid fixture value")
+        if cursor == "2":
+            raise TypeError("invalid fixture type")
+
+    baseline_calls, delivered = [], []
+    monkeypatch.setattr("qsuite.security.ingest_ssh", ingest)
+    monkeypatch.setattr("qsuite.security.baseline", baseline_calls.append)
+    monkeypatch.setattr(SecurityStore, "deliver", lambda observer: delivered.append(observer.get("journal_cursor")))
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: Journal(output))
+    observe_once(settings)
+    assert store.get("journal_cursor") == "3"
+    assert set(store.get("failures")) == {"192.0.2.3"}
+    assert [(row["protocol"], row["source"]) for row in store.events()["events"]] == [("SIEGE", "192.0.2.3")]
+    assert len(store.incidents()["incidents"]) == 1
+    with store.connect() as c:
+        assert c.execute("SELECT count(*) FROM outbox").fetchone()[0] == 1
+    assert store.get("heartbeat") is not None
+    assert baseline_calls == [settings] and delivered == ["3"]
 
 
 def test_integrity_needs_approval_and_deduplicates(settings, tmp_path):
