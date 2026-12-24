@@ -50,14 +50,14 @@ jobs:
           .venv/bin/python -m build
           mkdir -p dist/wheelhouse
           .venv/bin/pip download --require-hashes --only-binary=:all: -r requirements.lock -d dist/wheelhouse
-          cp dist/qsuite-1.1.0-py3-none-any.whl dist/wheelhouse/
+          cp dist/qsuite-1.2.0-py3-none-any.whl dist/wheelhouse/
           MINOR=$(python3 -c 'import sys; print(sys.version_info.minor)')
           .venv/bin/python scripts/build-deb.py --wheelhouse dist/wheelhouse --architecture amd64 --python-minor "$MINOR" --output dist
           dpkg-deb --info dist/*.deb
           dpkg-deb --contents dist/*.deb
           .venv/bin/python scripts/inspect-artifacts.py dist
           python3 -m venv .smoke-venv
-          .smoke-venv/bin/pip install --no-index --find-links dist/wheelhouse qsuite==1.1.0
+          .smoke-venv/bin/pip install --no-index --find-links dist/wheelhouse qsuite==1.2.0
           .smoke-venv/bin/python -I scripts/smoke-package.py
           .smoke-venv/bin/pip check
           (cd dist && sha256sum *.whl *.tar.gz *.deb > SHA256SUMS)
@@ -100,7 +100,7 @@ jobs:
       - name: Qualify installed services and package lifecycle on disposable VM
         run: |
           sudo env RUNNER_ENVIRONMENT=github-hosted QSUITE_DISPOSABLE_QUALIFICATION=yes \
-            /usr/bin/python3 scripts/qualify-deb.py qualified/qsuite_1.1.0_py3${{ matrix.minor }}_amd64.deb \
+            /usr/bin/python3 scripts/qualify-deb.py qualified/qsuite_1.2.0_py3${{ matrix.minor }}_amd64.deb \
             --report "$GITHUB_WORKSPACE/qualification.json"
       - name: Service diagnostics on failure
         if: failure()
@@ -112,6 +112,40 @@ jobs:
           name: installed-qualification-${{ matrix.minor }}
           path: qualification.json
           if-no-files-found: error
+
+  upgrade:
+    needs: tests
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            minor: 12
+            sha256: 660485308ad733445c4ac98d67e9efcccb0691164cbc43b9a99414ad8e4ee97b
+          - runner: ubuntu-26.04
+            minor: 14
+            sha256: a472b325330426d9630d715e957b2b4d2e28cd1278322d31162708c6995aff1c
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Fetch the published 1.1.0 package
+        run: |
+          mkdir "$RUNNER_TEMP/old"
+          cd "$RUNNER_TEMP/old"
+          curl -fL --retry 3 -O https://github.com/mrspersonalemail-stack/QSuite/releases/download/v1.1.0/qsuite_1.1.0_py3${{ matrix.minor }}_amd64.deb
+          echo "${{ matrix.sha256 }}  qsuite_1.1.0_py3${{ matrix.minor }}_amd64.deb" | sha256sum -c -
+      - name: Load firewall kernel modules
+        run: sudo modprobe -a ip_set ip_set_hash_net xt_set
+      - name: Upgrade 1.1.0 to 1.2.0 in disposable rootless containers
+        run: scripts/run-upgrade-tests.sh ${{ matrix.minor }} "$RUNNER_TEMP/old"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: upgrade-qualification-${{ matrix.minor }}
+          path: |
+            upgrade-py3*/*/report.json
+            upgrade-py3*/*/*.log
 
   secrets:
     runs-on: ubuntu-latest

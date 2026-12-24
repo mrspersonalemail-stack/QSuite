@@ -9,6 +9,7 @@ Start with **Installation → Getting started → Access modes**. Commands marke
 | [Getting started](getting-started.md) | HTTPS, Owner, first login, modules and users |
 | [Configuration](configuration.md) | Files, secrets, validation and changes |
 | [Architecture](architecture.md) | Processes, storage and trust boundaries |
+| [Architecture 2.0 contracts](architecture-2.0.md) | What the 2.0 rewrite must keep |
 | [Packages](packages.md) | All 13 modules and optional adapters |
 | [QSecurity](qsecurity.md) | Observation, severity, collectors and limitations |
 | [VPN/proxy protection](vpn-protection.md) | Optional QSecurity firewall add-on; off by default |
@@ -27,7 +28,9 @@ Start with **Installation → Getting started → Access modes**. Commands marke
 | [Security](security.md) | Threat model and defensive controls |
 | [Development](development.md) | Local environment, tests and packaging |
 | [Release readiness](release-readiness.md) | Evidence and publication blockers |
-| [v1.1.0 validation](release-readiness-v1.1.0.md) | Current release gates and VPN packet qualification |
+| [v1.2.0 release notes](release-notes-v1.2.0.md) | Changes and what you will notice when upgrading |
+| [v1.2.0 validation](release-readiness-v1.2.0.md) | Release gates for 1.2.0 |
+| [v1.1.0 validation](release-readiness-v1.1.0.md) | Earlier release gates and VPN packet qualification |
 
 [Responsible disclosure](../SECURITY.md) · [Contributing](../CONTRIBUTING.md) ·
 [Implementation status](implementation-status.md)

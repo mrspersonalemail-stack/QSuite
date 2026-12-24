@@ -1,9 +1,12 @@
 # Upgrading
 
-Ubuntu 24.04/26.04 amd64 clean installation and same-version reinstall/resume are
-qualified for v1.0.0. Schema migration and failed-migration recovery are covered by
-automated tests. Older-version binary upgrades, reboot and full software/database
-rollback have not been qualified; preserve independent recovery copies.
+These notes cover upgrading from 1.1.0 to 1.2.0 on Ubuntu 24.04/26.04 amd64.
+`scripts/run-upgrade-tests.sh` tests that path from the published 1.1.0 packages; see
+the [validation record](release-readiness-v1.2.0.md) for results. Schema migration and
+failed-migration recovery are covered by automated tests. Reboot and full
+software/database rollback have not been qualified; preserve independent recovery copies.
+Read [what you will notice](release-notes-v1.2.0.md) first. To move off 1.1.0 and
+remove QSuite, upgrade first, then remove. Reload open browser tabs afterwards.
 
 1. Read release notes, verify provenance, Python minor, architecture and checksum.
 2. Keep SSH/console access. Record active QSuite and managed-workload services.
@@ -12,12 +15,14 @@ rollback have not been qualified; preserve independent recovery copies.
 4. Use the local verified package:
 
 ```sh
-sudo qsuite update ./qsuite_1.0.0_py314_amd64.deb --sha256 VERIFIED_SHA256
+sudo qsuite update ./qsuite_1.2.0_py314_amd64.deb --sha256 VERIFIED_SHA256
 ```
 
-The update command copies the local package (up to 1 GiB) into a private staging
-directory under `/var/lib`, then verifies and installs that copy. It snapshots the
-application DB and configuration under `/var/backups/qsuite` and sets finite watchdog maintenance. This
+The installed version runs `qsuite update`, so upgrading from 1.1.0 verifies and
+installs the file you name directly; keep it where only you or root can write. From 1.2.0
+on, the command first copies the package (up to 1 GiB) into a private staging directory
+under `/var/lib`. Both versions snapshot the application DB and configuration under
+`/var/backups/qsuite` and set finite watchdog maintenance. This
 is not a complete backup of QSecurity, TLS material, other credentials or workloads.
 The package records active QSuite units before stopping them and resumes those units
 after a successful install. Abort hooks also resume saved units, including from the

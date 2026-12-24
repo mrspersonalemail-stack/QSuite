@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "QSuite",
-    "version": "1.0.0"
+    "version": "1.2.0"
   },
   "paths": {
     "/api/v1/health": {
@@ -439,6 +439,22 @@
       "get": {
         "summary": "Events",
         "operationId": "events_api_v1_security_events_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/security/network-protection": {
+      "get": {
+        "summary": "Network Protection",
+        "operationId": "network_protection_api_v1_security_network_protection_get",
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -1232,6 +1248,43 @@
       "post": {
         "summary": "Revoke All",
         "operationId": "revoke_all_api_v1_users__identifier__sessions_revoke_post",
+        "parameters": [
+          {
+            "name": "identifier",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Identifier"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/users/{identifier}/mfa/reset": {
+      "post": {
+        "summary": "Reset Mfa",
+        "operationId": "reset_mfa_api_v1_users__identifier__mfa_reset_post",
         "parameters": [
           {
             "name": "identifier",

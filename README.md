@@ -7,9 +7,9 @@ security observation, service operations and recovery workflows. QSuite brings
 common tasks into a responsive interface while keeping permissions and privileged
 operations on the server.
 
-**Current release:** [QSuite v1.1.0](https://github.com/mrspersonalemail-stack/QSuite/releases/tag/v1.1.0).
+**Version:** [QSuite v1.2.0](https://github.com/mrspersonalemail-stack/QSuite/releases/tag/v1.2.0).
 Read the [installation guide](docs/installation.md) and
-[validation scope](docs/release-readiness-v1.1.0.md). This project has not received an
+[validation scope](docs/release-readiness-v1.2.0.md). This project has not received an
 independent security audit or certification.
 
 Screenshots await an isolated browser review. Production screenshots are excluded
@@ -44,7 +44,7 @@ permission or named security protocol is not proof of an implemented capability.
 
 ## Platform status
 
-Release packages are qualified on systemd-based Ubuntu 24.04 amd64 / Python 3.12
+Release packages target systemd-based Ubuntu 24.04 amd64 / Python 3.12
 and Ubuntu 26.04 amd64 / Python 3.14. Debian 12/13 pass container tests and builds;
 their installed systemd lifecycle remains unqualified. Arch Linux is a development
 host. See [installation](docs/installation.md) for the exact platform and test scope.
@@ -57,7 +57,7 @@ installing a locally downloaded package:
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing
-sudo apt install ./qsuite_1.1.0_py314_amd64.deb
+sudo apt install ./qsuite_1.2.0_py314_amd64.deb
 qsuite version
 ```
 

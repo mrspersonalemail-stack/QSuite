@@ -67,7 +67,7 @@ def qualify(package, report):
     opt.chmod(0o755)
     package = package.resolve(strict=True)
     require(sys.version_info.minor in {12, 14}
-            and package.name == f"qsuite_1.1.0_py3{sys.version_info.minor}_amd64.deb",
+            and package.name == f"qsuite_1.2.0_py3{sys.version_info.minor}_amd64.deb",
             "wrong qualification target")
     evidence = {"os": platform.freedesktop_os_release()["PRETTY_NAME"],
                 "python": platform.python_version(), "architecture": platform.machine(),
@@ -85,7 +85,7 @@ def qualify(package, report):
             os.umask(before)
 
     install_package()
-    require(run("qsuite", "version").strip() == "1.1.0", "CLI version mismatch")
+    require(run("qsuite", "version").strip() == "1.2.0", "CLI version mismatch")
     for name in [*UNITS, "qsuite-watchdog.service"]:
         info = (Path("/etc/systemd/system") / name).stat()
         require(info.st_uid == 0 and not info.st_mode & 0o022, "installed systemd unit is writable/unowned")
@@ -144,7 +144,7 @@ def qualify(package, report):
         raise RuntimeError("installed HTTPS service did not become healthy")
 
     ready()
-    require(json.loads(request("/api/v1/health")[2])["version"] == "1.1.0", "API version mismatch")
+    require(json.loads(request("/api/v1/health")[2])["version"] == "1.2.0", "API version mismatch")
     status, headers, body = request("/login")
     require(status == 200 and "text/html" in headers["Content-Type"] and b"QSuite" in body,
             "installed login document unavailable")

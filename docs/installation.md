@@ -2,20 +2,19 @@
 
 ## Qualification and requirements
 
-QSuite v1.1.0 release packages are qualified on:
+QSuite v1.2.0 release packages target:
 
 | System | Architecture | System Python | Package |
 | --- | --- | --- | --- |
-| Ubuntu 24.04 | amd64 | 3.12 | `qsuite_1.1.0_py312_amd64.deb` |
-| Ubuntu 26.04 | amd64 | 3.14 | `qsuite_1.1.0_py314_amd64.deb` |
+| Ubuntu 24.04 | amd64 | 3.12 | `qsuite_1.2.0_py312_amd64.deb` |
+| Ubuntu 26.04 | amd64 | 3.14 | `qsuite_1.2.0_py314_amd64.deb` |
 
-Both ran fresh installation, real systemd services, HTTPS/Owner login, package discovery,
-same-version reinstall/resume and data-preserving removal/purge on disposable hosted VMs.
-Debian 12 (3.11) and Debian 13 (3.13) pass container tests and package builds; their
-installed systemd lifecycle has not been qualified, so Debian-specific binaries are
-not attached to this stable release. ARM64, Arch and RHEL are not qualified release targets.
-See the [validation record](release-readiness.md) for limitations, including reboot,
-real mobile/terminal acceptance and older-version binary upgrades.
+The [v1.2.0 validation record](release-readiness-v1.2.0.md) shows which release gates
+have passed and which are still pending. Debian 12 (3.11) and Debian 13 (3.13) are
+covered by container tests and package builds only; their installed systemd lifecycle
+is not qualified and no Debian-specific binaries are attached. ARM64, Arch and RHEL
+are not qualified release targets. Reboot, real mobile/terminal acceptance and full
+rollback remain unqualified; see [upgrading](upgrading.md).
 
 Requirements: Debian/Ubuntu, systemd as the service manager, Python 3.11+, a matching
 architecture/minor-specific package, root for installation, `python3-venv`, OpenSSL
@@ -26,7 +25,7 @@ private state, archives and optional scans. There is no signed APT repository.
 ## Install a verified package
 
 Obtain the matching package and `SHA256SUMS` from the
-[QSuite v1.1.0 release](https://github.com/mrspersonalemail-stack/QSuite/releases/tag/v1.1.0).
+[QSuite v1.2.0 release](https://github.com/mrspersonalemail-stack/QSuite/releases/tag/v1.2.0).
 Compare provenance through a trusted channel: a checksum downloaded from the same
 compromised source does not authenticate its publisher.
 
@@ -34,7 +33,7 @@ compromised source does not authenticate its publisher.
 python3 --version
 dpkg --print-architecture
 sha256sum -c SHA256SUMS --ignore-missing
-sudo apt install ./qsuite_1.1.0_py314_amd64.deb
+sudo apt install ./qsuite_1.2.0_py314_amd64.deb
 qsuite version
 ```
 

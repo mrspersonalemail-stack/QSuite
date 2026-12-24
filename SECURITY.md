@@ -2,7 +2,7 @@
 
 ## Release support
 
-QSuite v1.1.0 is the current stable release. Fixes target the latest 1.1.x release.
+The supported release line is 1.2.x. Fixes target the latest 1.2.x release.
 Older development snapshots have no maintenance guarantee.
 No independent security audit or certification is
 claimed. Monitor releases and review changes before installing administrative tools.
