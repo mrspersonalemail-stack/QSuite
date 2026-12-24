@@ -547,13 +547,19 @@ def create_app(settings: Settings, key: bytes, *, broker=helper_request, news_tr
         return identifier
 
     async def queue(operation, target, required, fresh, actor, address):
-        identifier = await asyncio.to_thread(persist_job, operation, target, required, actor, address)
-        task = asyncio.create_task(
-            execute_job(identifier, operation, target, actor, address, fresh)
-        )
-        tasks.add(task)
-        task.add_done_callback(tasks.discard)
-        return {"job": identifier}
+        async def submit():
+            identifier = await asyncio.to_thread(persist_job, operation, target, required, actor, address)
+            task = asyncio.create_task(
+                execute_job(identifier, operation, target, actor, address, fresh)
+            )
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+            return {"job": identifier}
+
+        submission = asyncio.create_task(submit())
+        tasks.add(submission)
+        submission.add_done_callback(tasks.discard)
+        return await asyncio.shield(submission)
 
 
     def add_operation(path, operation, required, fresh):
@@ -572,10 +578,7 @@ def create_app(settings: Settings, key: bytes, *, broker=helper_request, news_tr
                     raise HTTPException(422, "service not allowlisted")
             elif operation not in {"security.scan", "security.baseline"} and body.target:
                 raise HTTPException(422, "operation does not accept parameters")
-            submission = asyncio.create_task(queue(operation, body.target, required, fresh, actor, source(request)))
-            tasks.add(submission)
-            submission.add_done_callback(tasks.discard)
-            return await asyncio.shield(submission)
+            return await queue(operation, body.target, required, fresh, actor, source(request))
 
         app.add_api_route("/api/v1/" + path, handler, methods=["POST"], status_code=202, name=operation)
 

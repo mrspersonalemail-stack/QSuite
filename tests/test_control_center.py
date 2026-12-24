@@ -395,3 +395,12 @@ def test_saving_webhook_skips_stale_backlog_but_allows_manual_retry(client, app)
     assert [event["id"] for event in skipped] == [old]
     assert client.post(f"/api/v1/news/admin/{old}/retry", json={}, headers=h).status_code == 200
     assert states()[old] == "queued"
+
+
+def test_allowed_package_action_queues_exactly_one_job(client, app, settings):
+    settings.services["qsecurity"] = "qsecurity.service"
+    headers = login(client)
+    response = client.post("/api/v1/packages/qsecurity/actions/scan_quick", json={}, headers=headers)
+    assert response.status_code == 200, response.text
+    rows = app.state.db.rows("SELECT id,operation FROM jobs")
+    assert rows == [{"id": response.json()["job"], "operation": "security.scan"}]

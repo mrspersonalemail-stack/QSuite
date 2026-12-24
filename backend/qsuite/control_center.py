@@ -125,7 +125,7 @@ def routes(app, db, news, session, permission, source, read, queue):
         # Refuse even unused arbitrary browser parameters.
         if await request.json() != {}:
             raise HTTPException(422, "package actions accept no command parameters")
-        return queue(
+        return await queue(
             capability["operation"],
             capability["target"],
             capability["permission"],
