@@ -236,7 +236,7 @@ def observed():
 
 
 def save_status(settings, value=None, *, phase="ready"):
-    data = {"enabled": settings.security.vpn_protection_enabled, "active": observed(),
+    data = {"enabled": settings.security.vpn_protection_enabled if settings else False, "active": observed(),
             "observed": time.time(), "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
             "phase": phase, "updated": value.get("updated") if value else None,
             "feed_counts": {k: len(v) for k, v in value["feeds"].items()} if value else {}}
@@ -279,7 +279,7 @@ def check_management(values):
 
 
 def execute(action):
-    settings = load(privileged=True)
+    settings = load(privileged=True) if action != "remove" else None
     if action == "status":
         return status(settings)
     if os.geteuid() != 0:
@@ -288,7 +288,23 @@ def execute(action):
     check_root_file(ROOT)
     with (ROOT / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        settings = load(privileged=True)
+        settings = load(privileged=True) if action != "remove" else None
+        if action == "remove":
+            # Always use the disable transaction, regardless of config or IPv4
+            # markers: removal must also retire an orphaned IPv6 block/hook.
+            if any((UFW / name).exists() for name in ("before.rules", "before6.rules", "before.init")):
+                firewall(False)
+                for program, chain in (("iptables", "ufw-qnetguard"), ("ip6tables", "ufw6-qnetguard")):
+                    run(["/usr/sbin/" + program, "-F", chain], required=False)
+                    run(["/usr/sbin/" + program, "-X", chain], required=False)
+            if shutil.which("ipset"):
+                for name in ("qng_deny4", "qng_deny6", "qng_allow4", "qng_allow6"):
+                    for target in (name, name + "_next"):
+                        result = run(["/usr/sbin/ipset", "destroy", target], required=False)
+                        if result.returncode and run(["/usr/sbin/ipset", "list", target], required=False).returncode == 0:
+                            save_status(settings, phase="firewall removed; managed ipset removal failed; package removal refused")
+                            raise GuardError("managed ipset removal failed; package removal refused")
+            return save_status(settings, phase="removed; explicit reconciliation required")
         enabled = settings.security.vpn_protection_enabled
         if not enabled:
             if (UFW / "before.rules").exists() and BEGIN in (UFW / "before.rules").read_text():
@@ -348,7 +364,7 @@ def restore():
 
 def main():
     parser = argparse.ArgumentParser(description="QSecurity optional host VPN/proxy protection")
-    parser.add_argument("action", choices=("status", "reconcile", "refresh", "restore"))
+    parser.add_argument("action", choices=("status", "reconcile", "refresh", "restore", "remove"))
     args = parser.parse_args()
     try:
         if args.action == "restore":

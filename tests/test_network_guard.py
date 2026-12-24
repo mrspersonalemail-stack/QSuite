@@ -192,3 +192,76 @@ def test_redirects_cannot_contact_another_origin_or_plain_http():
     for target in ["http://raw.githubusercontent.com/list", "https://evil.invalid/", "https://127.0.0.1/"]:
         with pytest.raises(ValueError, match="different origin"):
             ng.SameOriginRedirect().redirect_request(request, None, 302, "redirect", {}, target)
+
+
+def test_package_removal_cleans_owned_objects_even_with_ipv4_marker_missing(firewall_files, tmp_path, monkeypatch):
+    root, originals = firewall_files
+    state = root / "state"
+    monkeypatch.setattr(ng, "ROOT", state)
+    monkeypatch.setattr(ng.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(ng, "load", lambda **kw: (_ for _ in ()).throw(ValueError("invalid config.toml")))
+    monkeypatch.setattr(ng.shutil, "which", lambda p: "/usr/sbin/" + p)
+    calls = []
+    monkeypatch.setattr(ng, "run", lambda argv, **kw: (calls.append(argv) or SimpleNamespace(returncode=0, stdout="Status: active")))
+    monkeypatch.setattr(ng, "download", lambda *a: pytest.fail("removal must be offline"))
+    ng.firewall(True)
+    (root / "before.rules").write_text(originals["before.rules"])
+    result = ng.execute("remove")
+    assert result["active"] is False and "removed" in result["phase"]
+    assert all((root / name).read_bytes() == text.encode() for name, text in originals.items())
+    assert ng.status(Settings(security={"vpn_protection_enabled": True}))["active"] is False
+    assert ["/usr/sbin/ufw", "reload"] in calls
+    for program, chain in (("iptables", "ufw-qnetguard"), ("ip6tables", "ufw6-qnetguard")):
+        assert ["/usr/sbin/" + program, "-X", chain] in calls
+    assert {a[2] for a in calls if a[1] == "destroy"} == {
+        n + suffix for n in ("qng_deny4", "qng_deny6", "qng_allow4", "qng_allow6") for suffix in ("", "_next")}
+    assert not any("reset" in a or "disable" in a for a in calls)
+    ng.execute("remove")
+    monkeypatch.setattr(ng, "firewall", lambda enabled: (_ for _ in ()).throw(ng.GuardError("cleanup failed")))
+    with pytest.raises(ng.GuardError, match="cleanup failed"):
+        ng.execute("remove")
+    from tests.test_packaging import module
+    from pathlib import Path
+
+    package = module("remove_lifecycle", "package.py")
+    monkeypatch.setattr(package, "STATE", state)
+    monkeypatch.setattr(package, "Path", lambda path: state if path == "/run/systemd/system" else root if path == "/etc/ufw" else Path(path))
+    monkeypatch.setattr(package, "trusted_runtime_path", lambda path: None)
+    lifecycle_calls = []
+    def package_run(argv, **kwargs):
+        lifecycle_calls.append(argv)
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(package.subprocess, "run", package_run)
+    monkeypatch.setattr(package.sys, "argv", ["package.py", "stop", "remove"])
+    (root / "before.init").write_text(originals["before.init"] + ng.BEGIN + ng.END)
+    package.main()
+    cleanup = ["/opt/qsuite/current/venv/bin/python", "-m", "qsuite.network_guard", "remove"]
+    assert cleanup in lifecycle_calls
+    assert lifecycle_calls.index(cleanup) > next(i for i, a in enumerate(lifecycle_calls) if "disable" in a)
+    assert lifecycle_calls.index(cleanup) > next(i for i, a in enumerate(lifecycle_calls) if "qsuite-network-guard-refresh.service" in a)
+    monkeypatch.setattr(package, "remove_network_guard", lambda: (_ for _ in ()).throw(ValueError("refuse removal")))
+    with pytest.raises(ValueError, match="refuse removal"):
+        package.main()
+
+
+def test_failed_set_destruction_records_removed_firewall(firewall_files, monkeypatch):
+    root, originals = firewall_files
+    monkeypatch.setattr(ng, "ROOT", root / "state")
+    monkeypatch.setattr(ng.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(ng.shutil, "which", lambda p: "/usr/sbin/" + p)
+    monkeypatch.setattr(ng, "load", lambda **kw: pytest.fail("remove must not load config"))
+    monkeypatch.setattr(ng, "run", lambda *a, **k: SimpleNamespace(returncode=0))
+    ng.firewall(True)
+    ng.ROOT.mkdir()
+    ng.save_status(Settings(security={"vpn_protection_enabled": True}))
+
+    def run(argv, **kwargs):
+        return SimpleNamespace(returncode=1 if argv[1] == "destroy" else 0)
+
+    monkeypatch.setattr(ng, "run", run)
+    with pytest.raises(ng.GuardError, match="ipset removal failed"):
+        ng.execute("remove")
+    saved = json.loads((ng.ROOT / "status.json").read_text())
+    assert saved["active"] is False
+    assert "ipset removal failed" in saved["phase"]
+    assert all((root / name).read_text() == text for name, text in originals.items())

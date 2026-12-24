@@ -329,6 +329,7 @@ def test_abort_paths_restore_saved_services_without_payload(tmp_path, monkeypatc
     with pytest.raises(ValueError, match="invalid service resume state"):
         package.resume_units(tmp_path)
     resume.unlink()
+    monkeypatch.setattr(package, "remove_network_guard", lambda: None)
     monkeypatch.setattr(package, "Path", lambda path: tmp_path if path == "/run/systemd/system" else Path(path))
     monkeypatch.setattr(package.subprocess, "run", lambda argv, **kw: SimpleNamespace(
         returncode=0 if argv[-1] == units[1] else 3))
@@ -345,3 +346,54 @@ def test_abort_paths_restore_saved_services_without_payload(tmp_path, monkeypatc
     assert ["/usr/bin/systemctl", "enable", units[0]] in calls
     assert ["/usr/bin/systemctl", "start", units[0]] in calls
     assert not resume.exists() and not enabled.exists()
+
+
+def test_removal_without_markers_needs_no_runtime_or_config(tmp_path, monkeypatch, capsys):
+    import pytest
+    import subprocess
+
+    package = module("marker_removal", "package.py")
+    mapping = {"/run/systemd/system": tmp_path, "/etc/ufw": tmp_path / "ufw",
+               "/opt/qsuite/current/venv": tmp_path / "missing-venv"}
+    mapping["/etc/ufw"].mkdir()
+    monkeypatch.setattr(package, "Path", lambda path: mapping.get(str(path), Path(path)))
+    monkeypatch.setattr(package, "STATE", tmp_path / "state")
+    monkeypatch.setattr(package.sys, "argv", ["package.py", "stop", "remove"])
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if argv[0] != "/usr/bin/systemctl":
+            raise FileNotFoundError("missing venv")
+        if "stop" in argv and kwargs.get("check"):
+            raise subprocess.CalledProcessError(5, argv)
+        return SimpleNamespace(returncode=5)
+
+    monkeypatch.setattr(package.subprocess, "run", run)
+    package.main()
+    assert all(a[0] == "/usr/bin/systemctl" for a in calls)
+    for name in ("before.rules", "before6.rules", "before.init"):
+        marker = mapping["/etc/ufw"] / name
+        marker.write_text("# BEGIN QSUITE VPN PROTECTION\n")
+        with pytest.raises((OSError, ValueError)):
+            package.main()
+        message = capsys.readouterr().err
+        assert "QSuite VPN" in message and "remain" in message and "repair" in message
+        marker.unlink()
+
+
+def test_removal_without_systemd_warns_only_for_owned_markers(tmp_path, monkeypatch, capsys):
+    package = module("offline_removal", "package.py")
+    mapping = {"/run/systemd/system": tmp_path / "absent", "/etc/ufw": tmp_path}
+    monkeypatch.setattr(package, "Path", lambda path: mapping.get(str(path), Path(path)))
+    monkeypatch.setattr(package.sys, "argv", ["package.py", "stop", "remove"])
+    monkeypatch.setattr(package.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no systemctl or cleanup without systemd")))
+    package.main()
+    assert capsys.readouterr().err == ""
+    for name in ("before.rules", "before6.rules", "before.init"):
+        marker = tmp_path / name
+        marker.write_text("# BEGIN QSUITE VPN PROTECTION\n")
+        package.main()
+        message = capsys.readouterr().err
+        assert "QSuite VPN" in message and "remain" in message and "systemd" in message
+        marker.unlink()

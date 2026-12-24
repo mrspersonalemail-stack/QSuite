@@ -104,10 +104,36 @@ def resume_units(state=STATE):
     (state / "maintenance.json").unlink(missing_ok=True)
 
 
+def network_guard_markers():
+    for name in ("before.rules", "before6.rules", "before.init"):
+        try:
+            if "# BEGIN QSUITE VPN PROTECTION" in (Path("/etc/ufw") / name).read_text():
+                return True
+        except FileNotFoundError:
+            pass
+    return False
+
+
+def remove_network_guard():
+    try:
+        if not network_guard_markers():
+            return
+        runtime = Path("/opt/qsuite/current/venv")
+        trusted_runtime_path(runtime / "bin/python")
+        subprocess.run(  # noqa: S603 -- local package entrypoint, no download
+            [str(runtime / "bin/python"), "-m", "qsuite.network_guard", "remove"], check=True,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        print("QSuite VPN rules or boot hook may remain in /etc/ufw; repair the QSuite runtime, run qsuite-network-guard remove as root, then retry package removal", file=sys.stderr)
+        raise
+
+
 def main():
     action = sys.argv[1]
     if action == "install" and len(sys.argv) > 2 and sys.argv[2] in {"abort-upgrade", "abort-remove", "abort-deconfigure"}:
         try:
+            if sys.argv[2] in {"abort-remove", "abort-deconfigure"}:
+                print("QSuite: VPN protection may have been removed; explicitly reconcile protection before relying on it", file=sys.stderr)
             resume_units(STATE)
         except (OSError, ValueError, subprocess.SubprocessError):
             print("QSuite: abort recovery incomplete; inspect package resume state", file=sys.stderr)
@@ -143,6 +169,12 @@ def main():
             if operation == "disable":
                 argv.append("--now")
             subprocess.run([*argv, *UNITS], check=False)  # noqa: S603
+            if operation == "disable":
+                subprocess.run(["/usr/bin/systemctl", "stop", "qsuite-network-guard-refresh.service",
+                                "qsuite-network-guard.service"], check=False)  # noqa: S603
+                remove_network_guard()
+        elif len(sys.argv) > 2 and sys.argv[2] == "remove" and network_guard_markers():
+            print("QSuite VPN rules or boot hook remain in /etc/ufw; start systemd and run qsuite-network-guard remove as root before relying on removal", file=sys.stderr)
         return
     if action != "install":
         raise ValueError("invalid package lifecycle action")
