@@ -297,3 +297,14 @@ def test_offsite_status_rejects_oversized_and_unsafe_content(settings, tmp_path)
     status.unlink()
     os.mkfifo(status)
     assert backups(settings)["offsite"] == {"state": "unknown"}
+
+
+def test_offsite_directory_does_not_leak_descriptors(settings, tmp_path):
+    import os
+    from qsuite.helper import backups
+
+    settings = settings.model_copy(update={"integration": settings.integration.model_copy(update={"backup_root": str(tmp_path), "offsite_status": str(tmp_path)})})
+    before = len(os.listdir("/proc/self/fd"))
+    for _ in range(20):
+        assert backups(settings)["offsite"] == {"state": "unknown"}
+    assert len(os.listdir("/proc/self/fd")) == before

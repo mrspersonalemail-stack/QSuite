@@ -25,6 +25,7 @@ Native daemons are `qsuite-agent.service`, `qsuite-helper.service`,
 Inspect their logs through `sudo journalctl -u UNIT -n 100 --no-pager`.
 Action results also appear in private jobs/audit. Root-configured legacy tools
 retain their own logs and schedules; QSuite does not install or overwrite them.
+Legacy adapters execute the checked, resolved path, so a `#!` script reached through a symlink sees the resolved path as `$0`.
 
 ## Configure and operate
 

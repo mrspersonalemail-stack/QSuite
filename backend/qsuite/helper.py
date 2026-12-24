@@ -122,13 +122,20 @@ def backups(settings: Settings):
     if settings.integration.offsite_status:
         try:
             descriptor = os.open(settings.integration.offsite_status, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-            with os.fdopen(descriptor, "rb") as stream:
-                if stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                    content = stream.read(129)
+            try:
+                if stat.S_ISREG(os.fstat(descriptor).st_mode):
+                    content = bytearray()
+                    while len(content) < 129:
+                        chunk = os.read(descriptor, 129 - len(content))
+                        if not chunk:
+                            break
+                        content.extend(chunk)
                     if len(content) <= 128:
                         raw = content.decode("utf-8").strip().split("\t")
                         if len(raw) == 2 and raw[0] and raw[1] in {"PASS", "FAIL", "RUNNING"}:
                             offsite = {"state": raw[1], "timestamp": raw[0]}
+            finally:
+                os.close(descriptor)
         except (OSError, UnicodeError):
             pass
     return {
