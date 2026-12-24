@@ -8,7 +8,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import ipaddress
-from itertools import chain
+from itertools import chain, islice
 import json
 import os
 from pathlib import Path
@@ -17,6 +17,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import threading
 import time
 import uuid
 
@@ -104,13 +105,15 @@ class SecurityStore:
         confirmed_hostile=False,
         evidence=None,
         level=None,
+        timestamp=None,
         connection=None,
     ):
         if protocol not in PROTOCOLS:
             raise ValueError("unknown protocol")
         if source:
             source = str(ipaddress.ip_address(source))
-        now, identifier = int(time.time()), uuid.uuid4().hex
+        queued_at, identifier = int(time.time()), uuid.uuid4().hex
+        now = queued_at if timestamp is None else timestamp
         level = PROTOCOLS[protocol].level if level is None else level
         if not 0 <= level <= 5:
             raise ValueError("invalid severity")
@@ -184,7 +187,7 @@ class SecurityStore:
                             "title": f"QSecurity · {protocol} · L{level}",
                             "description": clean_summary,
                             "color": [0x45BA87, 0x6EB7FF, 0xF4BF55, 0xF17A47, 0xEC4B65, 0xBD68F5][level],
-                            "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
+                            "timestamp": dt.datetime.fromtimestamp(now, dt.timezone.utc).isoformat(),
                             "footer": {
                                 "text": f"Incident {incident or 'none'} · Evidence, not geography, determines response"
                             },
@@ -193,7 +196,7 @@ class SecurityStore:
                 }
                 c.execute(
                     "INSERT INTO outbox(id,level,payload,next_attempt) VALUES(?,?,?,?)",
-                    (identifier, level, json.dumps(payload), now),
+                    (identifier, level, json.dumps(payload), queued_at),
                 )
         return {"id": identifier, "incident": incident, "level": level}
 
@@ -418,7 +421,7 @@ FAILED = re.compile(rf"Failed {SSH_METHOD} for (?:invalid user )?(.*){SSH_PEER}{
 REPEATED = re.compile(r"message repeated ([1-9][0-9]{0,8}) times: \[ ?(.*)\]")
 
 
-def ingest_ssh(store: SecurityStore, entry: dict):
+def ingest_ssh(store: SecurityStore, entry: dict, *, connection=None):
     message = entry.get("MESSAGE", "")
     # Avoid accepting unrelated application's messages as SSH evidence.
     # SYSLOG_IDENTIFIER alone is forgeable with logger -t. Journald's trusted UID/comm are required.
@@ -458,52 +461,97 @@ def ingest_ssh(store: SecurityStore, entry: dict):
             session=session,
             attributed=source is not None,
             evidence={"lookup": "UNKNOWN", "source_port": port or "UNKNOWN", "pid": entry.get("_PID", "UNKNOWN")},
+            connection=connection,
         )
         return
-    state = store.get("failures", {})
-    now = int(time.time())
-    state = {key: item for key, item in state.items() if item["start"] > now - 300}
-    value = state.setdefault(source, {"start": now, "count": 0})
-    previous_count = value["count"]
-    value["count"] += count
-    if previous_count < 10 <= value["count"]:
-        store.record(
-            "SIEGE",
-            "Ten authentication failures from one source in five minutes; Fail2ban owns network enforcement",
-            source=source,
-            evidence={"failures": value["count"]},
-        )
-    store.set("failures", dict(list(state.items())[-1000:]))
+    timestamp = entry.get("__REALTIME_TIMESTAMP")
+    if not isinstance(timestamp, str) or not re.fullmatch(r"[0-9]{1,18}", timestamp):
+        return
+    now = int(timestamp) // 1_000_000
+    if now <= 0:
+        return
+    clock = int(time.time())
+    if now > clock + 300:
+        now = clock
+    with store.connect(connection=connection) as c:
+        if connection is None:
+            c.execute("BEGIN IMMEDIATE")
+        state = store.get("failures", {}, connection=c)
+        state = {key: item for key, item in state.items() if item["start"] > now - 300}
+        value = state.setdefault(source, {"start": now, "count": 0})
+        value["start"] = min(value["start"], now)
+        previous_count = value["count"]
+        value["count"] += count
+        if previous_count < 10 <= value["count"]:
+            store.record(
+                "SIEGE",
+                "Ten authentication failures from one source in five minutes; Fail2ban owns network enforcement",
+                source=source,
+                evidence={"failures": value["count"]},
+                timestamp=now,
+                connection=c,
+            )
+        store.set("failures", dict(list(state.items())[-1000:]), connection=c)
 
 
-def observe_once(settings: Settings):
-    store = SecurityStore(settings)
-    cursor = store.get("journal_cursor")
+def collect_ssh_journal(store: SecurityStore, cursor):
     argv = [
         "/usr/bin/journalctl",
         *(f"--identifier={name}" for name in SSH_SENDERS),
         "-o",
         "json",
         "--no-pager",
-        "-n",
-        "1000",
+        "--output-fields=MESSAGE,_UID,_COMM,_BOOT_ID,_PID",
     ]
-    argv += ["--after-cursor", cursor] if cursor else ["--since", "5 minutes ago"]
-    result = subprocess.run(argv, capture_output=True, timeout=10, check=False)  # noqa: S603
-    if result.returncode != 0:
+    argv += ["-n", "1000", "--after-cursor", cursor] if cursor else ["--since", "5 minutes ago"]
+    try:
+        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as journal:  # noqa: S603
+            timed_out = threading.Event()
+            progressed = False
+
+            def kill_on_timeout():
+                if journal.poll() is None:
+                    timed_out.set()
+                    journal.kill()
+
+            timeout = threading.Timer(10, kill_on_timeout)
+            timeout.start()
+            try:
+                while page := list(islice(journal.stdout, 1000)):
+                    for line in page:
+                        try:
+                            entry = json.loads(line)
+                        except ValueError:
+                            continue
+                        if not isinstance(entry, dict):
+                            continue
+                        next_cursor = entry.get("__CURSOR")
+                        if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor:
+                            continue
+                        try:
+                            ingest_ssh(store, entry)
+                        except (ValueError, TypeError):
+                            pass
+                        store.set("journal_cursor", next_cursor)
+                        cursor = next_cursor
+                        progressed = True
+                return journal.wait() == 0 or (timed_out.is_set() and progressed)
+            finally:
+                timeout.cancel()
+                if journal.poll() is None:
+                    journal.kill()
+    except OSError:
+        return False
+
+
+def observe_once(settings: Settings):
+    store = SecurityStore(settings)
+    if not collect_ssh_journal(store, store.get("journal_cursor")):
         if not store.get("journal_degraded", False):
             store.record("BLINDSPOT", "SSH journal collection unavailable")
         store.set("journal_degraded", True)
     else:
         store.set("journal_degraded", False)
-        for line in result.stdout.splitlines():
-            try:
-                entry = json.loads(line)
-                ingest_ssh(store, entry)
-                if entry.get("__CURSOR"):
-                    store.set("journal_cursor", entry["__CURSOR"])
-            except (ValueError, TypeError):
-                continue
     baseline(settings)
     store.set("heartbeat", int(time.time()))
     # A separate atomic file lets the read-only watchdog avoid SQLite WAL side effects.

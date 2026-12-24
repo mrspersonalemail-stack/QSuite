@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,25 @@ import pytest
 from qsuite.config import SecurityPolicy
 from qsuite.protocols import PROTOCOLS, classify_login, correlate, notification
 from qsuite.security import SecurityStore, baseline, ingest_ssh, observe_once, scan
+
+
+class Journal:
+    def __init__(self, output):
+        self.stdout = io.BytesIO(output)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.stdout.close()
+
+    def kill(self):
+        pytest.fail("journal fixture should not time out")
+
+    def wait(self):
+        return 0
+
+    poll = wait
 
 
 def test_named_protocols_exist():
@@ -125,6 +145,7 @@ def test_siege_requires_correlated_failures(settings):
         "_UID": "0",
         "_COMM": "sshd",
         "MESSAGE": "Failed password for invalid user test from 8.8.8.8 port 1234 ssh2",
+        "__REALTIME_TIMESTAMP": str(time.time_ns() // 1000),
     }
     for _ in range(9):
         ingest_ssh(store, entry)
@@ -210,6 +231,132 @@ def test_logger_tag_cannot_forge_ssh_attribution(settings):
     entry["_UID"] = "0"
     ingest_ssh(store, entry)
     assert not store.events()["events"]
+
+
+def test_first_journal_window_reads_all_pages_and_uses_entry_time(settings, monkeypatch):
+    store = SecurityStore(settings)
+    store.initialize()
+    monkeypatch.setattr("qsuite.security.baseline", lambda settings: None)
+    now = int(time.time())
+    monkeypatch.setattr("qsuite.security.time.time", lambda: now)
+    entries = []
+
+    def append(message, timestamp):
+        entries.append({
+            "_UID": "0", "_COMM": "sshd", "MESSAGE": message, "__CURSOR": f"entry-{len(entries)}",
+            "__REALTIME_TIMESTAMP": timestamp,
+        })
+
+    def failures(source, when, count):
+        for _ in range(count):
+            append(f"Failed password for test from {source} port 1234 ssh2", when)
+
+    append("Accepted password for root from 127.0.0.1 port 1234 ssh2", str((now - 300) * 1_000_000))
+    failures("192.0.2.1", str((now - 300) * 1_000_000), 5)
+    failures("192.0.2.2", str((now - 299) * 1_000_000), 5)
+    while len(entries) < 1000:
+        append("other journal message", str((now - 298) * 1_000_000))
+    failures("192.0.2.2", str((now - 1) * 1_000_000), 5)
+    failures("192.0.2.1", str(now * 1_000_000), 5)
+    failures("192.0.2.3", None, 10)
+    failures("192.0.2.4", "999999999999999999", 10)
+
+    def output(argv):
+        assert "--identifier=sshd-auth" in argv
+        selected = entries
+        if "--after-cursor" in argv:
+            after = argv[argv.index("--after-cursor") + 1]
+            selected = entries[int(after.removeprefix("entry-")) + 1:]
+        else:
+            assert "--since" in argv
+        if "-n" in argv:
+            selected = selected[-int(argv[argv.index("-n") + 1]):]
+        return b"".join(json.dumps(entry).encode() + b"\n" for entry in selected)
+
+    monkeypatch.setattr(subprocess, "Popen", lambda argv, **kwargs: Journal(output(argv)))
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kwargs: SimpleNamespace(stdout=output(argv), returncode=0))
+    observe_once(settings)
+    assert store.get("journal_cursor") == entries[-1]["__CURSOR"]
+    assert {row["protocol"] for row in store.events()["events"]} == {"HOMEGUARD", "SIEGE"}
+    sieges = [(row["source"], row["ts"]) for row in store.events()["events"] if row["protocol"] == "SIEGE"]
+    assert sorted(sieges) == [("192.0.2.2", now - 1), ("192.0.2.4", now)]
+    assert "192.0.2.3" not in store.get("failures")
+    observe_once(settings)
+    assert len(store.events()["events"]) == 3
+
+
+def test_siege_counts_failures_after_clock_moves_back(settings, monkeypatch):
+    store = SecurityStore(settings)
+    store.initialize()
+    now = int(time.time())
+    monkeypatch.setattr("qsuite.security.time.time", lambda: now)
+    source = "192.0.2.7"
+    message = f"Failed password for fixture from {source} port 1234 ssh2"
+    entry = {"_UID": "0", "_COMM": "sshd"}
+    ingest_ssh(store, {**entry, "MESSAGE": f"message repeated 3 times: [{message}]",
+                       "__REALTIME_TIMESTAMP": str(now * 1_000_000)})
+    now -= 3600
+    ingest_ssh(store, {**entry, "MESSAGE": f"message repeated 100 times: [{message}]",
+                       "__REALTIME_TIMESTAMP": str(now * 1_000_000)})
+    assert store.get("failures")[source] == {"start": now, "count": 103}
+    event, = store.events()["events"]
+    assert (event["protocol"], event["ts"]) == ("SIEGE", now)
+
+
+def test_siege_clamps_failures_ahead_of_the_clock(settings, monkeypatch):
+    store = SecurityStore(settings)
+    store.initialize()
+    now = int(time.time())
+    monkeypatch.setattr("qsuite.security.time.time", lambda: now)
+    source = "192.0.2.7"
+    ingest_ssh(store, {
+        "_UID": "0", "_COMM": "sshd",
+        "MESSAGE": f"message repeated 10 times: [Failed password for fixture from {source} port 1234 ssh2]",
+        "__REALTIME_TIMESTAMP": str((now + 301) * 1_000_000),
+    })
+    assert store.get("failures", {}).get(source) == {"start": now, "count": 10}
+    event, = store.events()["events"]
+    assert (event["protocol"], event["ts"]) == ("SIEGE", now)
+
+
+def test_journal_timeout_is_degraded_only_without_progress(settings, monkeypatch):
+    store = SecurityStore(settings)
+    store.initialize()
+    monkeypatch.setattr("qsuite.security.baseline", lambda settings: None)
+    callback = None
+
+    def timer(seconds, kill):
+        assert seconds == 10
+        nonlocal callback
+        callback = kill
+        return SimpleNamespace(start=lambda: None, cancel=lambda: None)
+
+    class TimedOutJournal(Journal):
+        returncode = None
+
+        def wait(self):
+            callback()
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            self.returncode = -9
+
+    monkeypatch.setattr("qsuite.security.threading.Timer", timer)
+    output = b'{"__CURSOR": "first"}\n'
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: TimedOutJournal(output))
+    observe_once(settings)
+    assert store.get("journal_cursor") == "first"
+    assert store.get("journal_degraded") is False
+    assert not store.events()["events"]
+
+    output = b""
+    observe_once(settings)
+    assert store.get("journal_degraded") is True
+    event, = store.events()["events"]
+    assert event["protocol"] == "BLINDSPOT"
 
 
 def test_integrity_needs_approval_and_deduplicates(settings, tmp_path):
@@ -325,6 +472,7 @@ def test_observation_skips_vanished_baseline_entries(settings, tmp_path, monkeyp
     monkeypatch.setattr(Path, "lstat", vanish_at(Path.lstat, before_lstat))
     monkeypatch.setattr(os, "readlink", vanish_at(os.readlink, before_readlink))
     monkeypatch.setattr(Path, "read_bytes", vanish_at(Path.read_bytes, before_read))
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: Journal(b""))
     monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: SimpleNamespace(stdout="", returncode=0))
     observe_once(settings)
     assert store.get("heartbeat") is not None
