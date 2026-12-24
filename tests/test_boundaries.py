@@ -214,3 +214,29 @@ def test_legacy_adapter_executes_checked_path_with_configured_argv(settings, tmp
     with pytest.raises(OperationError, match="intercepted"):
         Broker(settings).execute("doctor")
     assert seen == [checked]
+
+
+def test_terminal_launcher_excludes_writable_home_from_imports(settings, tmp_path, monkeypatch):
+    import os
+    import subprocess
+    from types import SimpleNamespace
+    import qsuite.helper as helper
+
+    settings = settings.model_copy(update={"terminal_enabled": True})
+    user = SimpleNamespace(pw_uid=12345, pw_gid=12345, pw_name="terminal", pw_dir=str(tmp_path))
+    monkeypatch.setattr(helper.pwd, "getpwnam", lambda name: user)
+    monkeypatch.setattr(helper.grp, "getgrnam", lambda name: SimpleNamespace(gr_gid=27))
+    monkeypatch.setattr(helper.os, "getgrouplist", lambda *args: [12345])
+    real_popen = subprocess.Popen
+    def launch(argv, **kwargs):
+        assert argv[1:3] == ["-P", "-m"]
+        assert kwargs["env"] == {"HOME": str(tmp_path), "USER": "terminal", "PATH": "/usr/bin:/bin", "TERM": "xterm-256color", "LANG": "C.UTF-8"}
+        # Probe the same interpreter and environment without starting a terminal.
+        with real_popen([argv[0], "-P", "-c", "import sys, os; assert sys.flags.safe_path; assert os.getcwd() not in sys.path"], cwd=kwargs["cwd"], env=kwargs["env"]) as child:
+            assert child.wait(timeout=5) == 0
+        return SimpleNamespace()
+    monkeypatch.setattr(helper.subprocess, "Popen", launch)
+    broker = Broker(settings)
+    identifier, master = broker.open_terminal()
+    os.close(master)
+    assert identifier in broker.terminals

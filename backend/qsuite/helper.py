@@ -324,7 +324,7 @@ class Broker:
             master, slave = pty.openpty()
             try:
                 child = subprocess.Popen(
-                    [sys.executable, "-m", "qsuite.terminal_child"],
+                    [sys.executable, "-P", "-m", "qsuite.terminal_child"],
                     stdin=slave,
                     stdout=slave,
                     stderr=slave,
