@@ -240,3 +240,36 @@ def test_terminal_launcher_excludes_writable_home_from_imports(settings, tmp_pat
     identifier, master = broker.open_terminal()
     os.close(master)
     assert identifier in broker.terminals
+
+
+def test_helper_client_authenticates_server_before_sending(settings, monkeypatch):
+    import socket
+    import struct
+    import qsuite.helper as helper
+
+    class Peer:
+        uid = 1000
+        sent = False
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def settimeout(self, value):
+            pass
+        def connect(self, path):
+            assert path == settings.helper_socket
+        def getsockopt(self, level, option, size):
+            assert (level, option, size) == (socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            return struct.pack("3i", 123, self.uid, 1000)
+        def sendall(self, value):
+            self.sent = True
+        def recv(self, size):
+            return b'{"data":{"forged":true}}\n'
+    peer = Peer()
+    monkeypatch.setattr(helper.socket, "socket", lambda *args: peer)
+    with pytest.raises(OperationError, match="peer"):
+        helper.request(settings, "status")
+    assert not peer.sent
+    peer.uid = 0
+    assert helper.request(settings, "status") == {"forged": True}
+    assert peer.sent

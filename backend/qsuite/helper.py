@@ -383,6 +383,9 @@ def request(settings: Settings, operation: str, target: str = "", *, receive_fd=
             7500 if operation == "security.scan" else 920 if operation == "restore_verify" else 420
         )
         connection.connect(settings.helper_socket)
+        _, peer_uid, _ = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        if peer_uid != 0:
+            raise OperationError("unauthorized helper peer")
         connection.sendall(json.dumps({"operation": operation, "target": target}).encode() + b"\n")
         descriptors = []
         try:
