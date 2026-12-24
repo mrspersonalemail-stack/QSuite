@@ -453,3 +453,22 @@ def test_upgrade_discards_legacy_pending_only_once(app, clock):
     with db.connect() as c:
         assert c.execute("PRAGMA user_version").fetchone()[0] == 3
         assert [r[0] for r in c.execute("SELECT version FROM migrations ORDER BY version")] == [1, 2, 3]
+
+
+def test_revoke_all_discards_pending_enrollment(app, clock):
+    from starlette.requests import Request
+
+    auth, db = app.state.auth, app.state.db
+    auth.create_user("enrolling", PASSWORD, "helper")
+    token, _ = auth.login("enrolling", PASSWORD, None, "LOCAL")
+    actor = auth.session(token)
+    first = pyotp.parse_uri(auth.enroll(actor))
+    owner_token, _ = auth.login("owner", PASSWORD, None, "OWNER")
+    owner = auth.session(owner_token)
+    revoke = next(r.endpoint for r in app.routes if getattr(r, "path", None) == "/api/v1/users/{identifier}/sessions/revoke")
+    request = Request({"type": "http", "client": ("LOCAL", 1), "headers": []})
+    revoke(actor["user_id"], request, owner)
+    assert not db.rows("SELECT * FROM sessions WHERE user_id=?", (actor["user_id"],))
+    token, _ = auth.login("enrolling", PASSWORD, None, "LOCAL")
+    second = pyotp.parse_uri(auth.enroll(auth.session(token)))
+    assert second.secret != first.secret
