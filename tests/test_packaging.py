@@ -348,6 +348,139 @@ def test_abort_paths_restore_saved_services_without_payload(tmp_path, monkeypatc
     assert not resume.exists() and not enabled.exists()
 
 
+def test_package_verifies_old_code_then_approves_only_wheel_hashes(tmp_path, monkeypatch, capsys, settings):
+    import hashlib
+    import io
+    import json
+    import zipfile
+    import pytest
+    import httpx
+    from qsuite import watchdog, watchdog_news
+    from tests.test_watchdog import prepare
+
+    package = module("verified_package", "package.py")
+    runtime = tmp_path / "runtime"
+    root = runtime / "venv/lib/python3.13/site-packages/qsuite"
+    root.mkdir(parents=True)
+    code = {"security.py": b"# approved\n", "watchdog.py": b'MODULES = ("security.py", "watchdog.py")\n'}
+    expected = {}
+    for name, content in code.items():
+        path = root / name
+        path.write_bytes(content)
+        path.chmod(0o644)
+        expected[name] = {"sha256": hashlib.sha256(content).hexdigest(), "uid": 0, "mode": 0o644}
+    real_stat = Path.stat
+    def owned_stat(path, *args, **kwargs):
+        info = real_stat(path, *args, **kwargs)
+        if path.parent.name == "qsuite" and path.name in code:
+            values = list(info)
+            values[4] = 0
+            return os.stat_result(values)
+        return info
+    monkeypatch.setattr(Path, "stat", owned_stat)
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "baseline.json").write_text(json.dumps(expected))
+    journals = []
+    monkeypatch.setattr(package.subprocess, "run", lambda argv, **kw: journals.append(kw["input"]))
+    package.report_old_code(runtime, state)
+    assert capsys.readouterr().out == ""
+    (root / "security.py").write_bytes(b"raise RuntimeError('must never import old code')\n")
+    package.report_old_code(runtime, state)
+    output = capsys.readouterr().out
+    qualifier = module("integrity_qualification", "qualify-upgrade.py")
+    assert any("security.py" in line for line in qualifier.mismatches(output))
+    assert "security.py" in journals[-1]
+    report = state / "package-integrity.json"
+    assert json.loads(report.read_text())["modules"] == ["security.py"]
+    (root / "security.py").write_bytes(code["security.py"])
+    package.report_old_code(runtime, state)  # failed-configure retry preserves evidence
+    assert capsys.readouterr().out == ""
+    assert json.loads(report.read_text())["pending"] is True
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        for name, content in code.items():
+            archive.writestr("qsuite/" + name, content)
+    approved = package.verified_baseline(stream.getvalue(), runtime)
+    assert approved == expected
+    (root / "security.py").write_bytes(b"# changed after comparison\n")
+    package.write_baseline(state, approved)
+    assert json.loads((state / "baseline.json").read_text()) == expected
+    with pytest.raises(ValueError, match="differs from verified wheel: security.py"):
+        package.verified_baseline(stream.getvalue(), runtime)
+    (state / "baseline.json").write_text('{"../secret": {}}')
+    package.report_old_code(runtime, state)
+    assert "old baseline unreadable" in capsys.readouterr().out
+    (state / "baseline.json").unlink()
+    package.report_old_code(runtime, state)
+    assert "old baseline missing" in capsys.readouterr().out
+    directory = prepare(settings, tmp_path, monkeypatch)
+    (directory / "package-integrity.json").write_bytes(report.read_bytes())
+    url = "https://discord.com/api/webhooks/123456789012345678/fixture-secret"
+    monkeypatch.setattr(watchdog_news, "channel", lambda s: (url, SimpleNamespace(l3_plus_mentions_everyone=False)))
+    statuses, client_class = [], httpx.Client
+    def respond(request):
+        assert "security.py" in request.content.decode()
+        assert "fixture-secret" not in request.content.decode()
+        statuses.append(503 if not statuses else 200)
+        return httpx.Response(statuses[-1])
+    monkeypatch.setattr(watchdog.httpx, "Client", lambda **kw: client_class(**kw, transport=httpx.MockTransport(respond)))
+    assert not watchdog.check(settings, state_dir=directory)["delivered"]
+    saved = json.loads((directory / "state.json").read_text())
+    watchdog.atomic(directory / "state.json", saved | {"next_attempt": 0})
+    assert watchdog.check(settings, state_dir=directory)["delivered"]
+    assert json.loads((directory / "package-integrity.json").read_text())["pending"] is False
+    assert json.loads((directory / "package-integrity.json").read_text())["modules"] == ["security.py"]
+    watchdog.atomic(directory / "package-integrity.json", json.loads(report.read_text()) | {"pending": True})
+    assert watchdog.check(settings, state_dir=directory)["delivered"]
+    assert statuses == [503, 200, 200]
+    from qsuite import __version__
+
+    lifecycle_state = tmp_path / "install-state"
+    lifecycle_state.mkdir()
+    (lifecycle_state / "baseline.json").write_text(json.dumps(expected))
+    opt = tmp_path / "opt"
+    opt.mkdir()
+    (opt / "current").symlink_to(runtime)
+    payload = tmp_path / "payload"
+    (payload / "wheelhouse").mkdir(parents=True)
+    wheel_name = f"qsuite-{__version__}-py3-none-any.whl"
+    (payload / "VERSION").write_text(__version__)
+    (payload / "wheelhouse" / wheel_name).write_bytes(stream.getvalue())
+    (payload / "wheels.json").write_text(json.dumps({wheel_name: hashlib.sha256(stream.getvalue()).hexdigest()}))
+    mapping = {"/opt/qsuite": opt, "/opt/qsuite/current": opt / "current",
+               "/usr/lib/qsuite": payload, "/run/systemd/system": tmp_path}
+    monkeypatch.setattr(package, "Path", lambda path: mapping.get(str(path), Path(path)))
+    monkeypatch.setattr(package, "STATE", lifecycle_state)
+    monkeypatch.setattr(package.platform, "freedesktop_os_release", lambda: {"ID": "ubuntu"})
+    monkeypatch.setattr(package, "trusted_runtime_path", lambda p: None)
+    monkeypatch.setattr(package, "runtime_directory", lambda p: p.mkdir(parents=True, exist_ok=True))
+    monkeypatch.setattr(package.sys, "argv", ["package.py", "install", "configure"])
+    installed = opt / __version__ / "venv/lib/python3.13/site-packages/qsuite"
+    def provision(argv, **kwargs):
+        if "venv" in argv:
+            python = opt / __version__ / "venv/bin/python"
+            python.parent.mkdir(parents=True)
+            python.write_text("fixture")
+        if "pip" in argv:
+            assert (opt / "current").resolve() == runtime
+            assert json.loads((lifecycle_state / "package-integrity.json").read_text())["modules"] == ["security.py"]
+            installed.mkdir(parents=True, exist_ok=True)
+            for name, content in code.items():
+                (installed / name).write_bytes(content)
+                (installed / name).chmod(0o644)
+        assert "--baseline-update" not in argv
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(package.subprocess, "run", provision)
+    before = os.umask(0o022)
+    try:
+        package.main()
+    finally:
+        os.umask(before)
+    assert (opt / "current").resolve() == opt / __version__
+    assert json.loads((lifecycle_state / "baseline.json").read_text()) == expected
+
+
 def test_removal_without_markers_needs_no_runtime_or_config(tmp_path, monkeypatch, capsys):
     import pytest
     import subprocess
@@ -382,6 +515,65 @@ def test_removal_without_markers_needs_no_runtime_or_config(tmp_path, monkeypatc
         marker.unlink()
 
 
+def test_configure_retry_after_install_failure_keeps_verified_baseline(tmp_path, monkeypatch):
+    import hashlib
+    import io
+    import json
+    import subprocess
+    import zipfile
+    import pytest
+    from qsuite import __version__
+
+    package = module("retry_baseline", "package.py")
+    opt, payload, state = (tmp_path / name for name in ("opt", "payload", "state"))
+    root = opt / __version__ / "venv/lib/python3.13/site-packages/qsuite"
+    root.mkdir(parents=True)
+    (root / "security.py").write_bytes(b"new code")
+    (payload / "wheelhouse").mkdir(parents=True)
+    (payload / "VERSION").write_text(__version__)
+    wheel = f"qsuite-{__version__}-py3-none-any.whl"
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        archive.writestr("qsuite/watchdog.py", 'MODULES = ("security.py",)')
+    content = stream.getvalue()
+    (payload / "wheelhouse" / wheel).write_bytes(content)
+    (payload / "wheels.json").write_text(json.dumps({wheel: hashlib.sha256(content).hexdigest()}))
+    info = (root / "security.py").stat()
+    expected = {"security.py": {"sha256": hashlib.sha256(b"new code").hexdigest(), "uid": info.st_uid, "mode": info.st_mode & 0o777}}
+    package.write_baseline(state, {"security.py": expected["security.py"] | {"sha256": "0" * 64}})
+    mapping = {"/opt/qsuite": opt, "/opt/qsuite/current": opt / "current",
+               "/usr/lib/qsuite": payload, "/run/systemd/system": tmp_path}
+    monkeypatch.setattr(package, "Path", lambda path: mapping.get(str(path), Path(path)))
+    monkeypatch.setattr(package, "STATE", state)
+    monkeypatch.setattr(package.platform, "freedesktop_os_release", lambda: {"ID": "ubuntu"})
+    monkeypatch.setattr(package, "trusted_runtime_path", lambda p: None)
+    monkeypatch.setattr(package, "no_default_acl", lambda p: None)
+    monkeypatch.setattr(package, "runtime_directory", lambda p: p.mkdir(parents=True, exist_ok=True))
+    monkeypatch.setattr(package, "verified_baseline", lambda *a: expected)
+    monkeypatch.setattr(package.sys, "argv", ["package.py", "install", "configure"])
+    attempts = []
+
+    def run(argv, **kwargs):
+        if argv[-1] == "install":
+            attempts.append(argv)
+            if len(attempts) == 1:
+                raise subprocess.CalledProcessError(1, argv)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(package.subprocess, "run", run)
+    before = os.umask(0o022)
+    try:
+        with pytest.raises(subprocess.CalledProcessError):
+            package.main()
+        assert (opt / "current").resolve() == opt / __version__
+        assert json.loads((state / "baseline.json").read_text()) == expected
+        package.main()
+    finally:
+        os.umask(before)
+    assert len(attempts) == 2
+    assert not (state / "package-integrity.json").exists()
+
+
 def test_removal_without_systemd_warns_only_for_owned_markers(tmp_path, monkeypatch, capsys):
     package = module("offline_removal", "package.py")
     mapping = {"/run/systemd/system": tmp_path / "absent", "/etc/ufw": tmp_path}
@@ -397,3 +589,18 @@ def test_removal_without_systemd_warns_only_for_owned_markers(tmp_path, monkeypa
         message = capsys.readouterr().err
         assert "QSuite VPN" in message and "remain" in message and "systemd" in message
         marker.unlink()
+
+
+def test_deeply_nested_baseline_is_reported_as_unreadable(tmp_path, monkeypatch, capsys):
+    import json
+
+    package = module("nested_baseline", "package.py")
+    current, state = tmp_path / "current", tmp_path / "state"
+    current.mkdir()
+    state.mkdir()
+    (state / "baseline.json").write_text("[" * 10000 + "0" + "]" * 10000)
+    monkeypatch.setattr(package.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0))
+    package.report_old_code(current, state)
+    assert "old baseline unreadable" in capsys.readouterr().out
+    report = json.loads((state / "package-integrity.json").read_text())
+    assert report["baseline_status"] == "unreadable" and report["pending"] is True

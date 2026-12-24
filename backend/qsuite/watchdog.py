@@ -155,8 +155,24 @@ def check(settings, *, state_dir=STATE_DIR):
                     condition = "qsecurity code differs from approved independent baseline"
     except (OSError, ValueError, subprocess.SubprocessError):
         condition = "qsecurity watchdog assessment unavailable"
+    report_path = state_dir / "package-integrity.json"
+    report = None
+    try:
+        if report_path.stat().st_size <= 65536:
+            candidate = json.loads(report_path.read_text())
+            if isinstance(candidate, dict) and candidate.get("pending") is True:
+                names = candidate.get("modules", [])
+                if isinstance(names, list) and all(isinstance(n, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*\.py", n) for n in names):
+                    if names:
+                        condition += "; QSuite package baseline mismatch: " + ", ".join(names)
+                        report = candidate
+                    elif candidate.get("baseline_status") in {"missing", "unreadable"}:
+                        condition += "; QSuite old baseline " + candidate["baseline_status"]
+                        report = candidate
+    except (OSError, ValueError):
+        pass
     healthy = condition == "healthy"
-    changed = condition != previous.get("condition")
+    changed = condition != previous.get("condition") or report is not None and previous.get("delivered") is True
     attempts = 0 if changed else previous.get("attempts", 0)
     delivered = False if changed else previous.get("delivered") is True
     next_attempt = 0 if changed else previous.get("next_attempt", 0)
@@ -213,6 +229,8 @@ def check(settings, *, state_dir=STATE_DIR):
             ),
             flush=True,
         )
+    if delivered and report is not None:
+        atomic(report_path, report | {"pending": False})
     atomic(
         previous_path,
         {

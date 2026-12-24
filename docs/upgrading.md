@@ -35,6 +35,19 @@ After upgrade, check `qsuite version`, `systemctl --failed`, HTTPS login, roles/
 news isolation, QSecurity heartbeat and watchdog; compare managed workload state
 with the inventory. A successful dpkg exit alone does not prove readiness.
 
+Before pip changes a runtime or the current link switches, the new package hashes
+the old baseline's named modules without importing old code. Each discrepancy is
+printed and journaled; missing or unreadable old approval is reported separately.
+Findings survive failed configuration and retries in
+`/var/lib/qsuite-watchdog/package-integrity.json`. The watchdog sends pending reports
+through its normal bounded webhook retry path and retains the evidence after delivery.
+Pending reports retain live outage and recovery conditions in watchdog logs and alerts.
+After pip, installation verifies the monitored modules against the manifest-checked
+wheel and writes those verified hashes as approval directly after switching `current`,
+before application installation, so configure retries compare the matching code.
+A discrepancy fails configuration.
+Manual root `qsuite-watchdog --baseline-update` remains an explicit local approval.
+
 ## Failure and rollback
 
 Keep old versioned runtimes and verified packages. A failed package step can leave

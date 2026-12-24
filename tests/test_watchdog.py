@@ -128,3 +128,41 @@ def test_watchdog_keeps_retrying_an_undelivered_alert(settings, tmp_path, monkey
     ):
         watchdog.atomic(path, damaged)
         assert watchdog.check(settings, state_dir=directory)["delivered"]
+
+
+def test_pending_package_report_preserves_outage_and_recovery(settings, tmp_path, monkeypatch, capsys):
+    directory = prepare(settings, tmp_path, monkeypatch)
+    code = watchdog.fingerprints()
+    payloads, client_class = [], httpx.Client
+
+    def respond(request):
+        payloads.append(json.loads(request.content))
+        return httpx.Response(503)
+
+    monkeypatch.setattr(watchdog.httpx, "Client", lambda **kw: client_class(**kw, transport=httpx.MockTransport(respond)))
+    for webhook in (False, True):
+        monkeypatch.setattr(watchdog_news, "channel", lambda s, webhook=webhook: (
+            ("https://discord.com/api/webhooks/123/fixture", SimpleNamespace(l3_plus_mentions_everyone=False))
+            if webhook else None))
+        watchdog.atomic(directory / "package-integrity.json", {"modules": ["security.py"], "pending": True})
+        (directory / "state.json").unlink(missing_ok=True)
+        baseline = watchdog.check(settings, state_dir=directory)["state"]
+        capsys.readouterr()
+        for failure in ("inactive", "heartbeat", "code"):
+            monkeypatch.setattr(watchdog.subprocess, "run", lambda *a, failure=failure, **k: SimpleNamespace(
+                stdout=f"ActiveState={'inactive' if failure == 'inactive' else 'active'}\nUnitFileState=enabled\nActiveEnterTimestampMonotonic=1\n", returncode=0))
+            watchdog.atomic(Path(settings.security_dir) / "heartbeat.json", {"timestamp": int(time.time()) - (1000 if failure == "heartbeat" else 0)})
+            monkeypatch.setattr(watchdog, "fingerprints", lambda failure=failure: code | ({"new.py": {"uid": 0, "mode": 0o644}} if failure == "code" else {}))
+            before = len(payloads)
+            result = watchdog.check(settings, state_dir=directory)
+            assert result["state"] != baseline
+            assert "security.py" in result["state"]
+            assert json.loads(capsys.readouterr().out)["condition"] == result["state"]
+            assert len(payloads) == before + int(webhook)
+            monkeypatch.setattr(watchdog.subprocess, "run", lambda *a, **k: SimpleNamespace(
+                stdout="ActiveState=active\nUnitFileState=enabled\nActiveEnterTimestampMonotonic=1\n", returncode=0))
+            watchdog.atomic(Path(settings.security_dir) / "heartbeat.json", {"timestamp": int(time.time())})
+            monkeypatch.setattr(watchdog, "fingerprints", lambda: code)
+            assert watchdog.check(settings, state_dir=directory)["state"] == baseline
+            assert json.loads(capsys.readouterr().out)["condition"] == baseline
+            assert json.loads((directory / "package-integrity.json").read_text())["pending"] is True

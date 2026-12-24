@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Data-preserving Debian package lifecycle. Runs under dpkg's root context."""
 
+import ast
 import hashlib
 import errno
 import json
+import io
 import os
 from pathlib import Path
 import platform
@@ -12,6 +14,7 @@ import stat
 import subprocess
 import sys
 import time
+import zipfile
 
 UNITS = ["qsuite-agent.service", "qsuite-helper.service", "qsecurity.service", "qsuite-watchdog.timer", "qsuite-network-guard-refresh.timer"]
 STATE = Path("/var/lib/qsuite-watchdog")
@@ -128,6 +131,110 @@ def remove_network_guard():
         raise
 
 
+def module_root(runtime):
+    roots = list((runtime / "venv/lib").glob("python*/site-packages/qsuite"))
+    if len(roots) != 1:
+        raise ValueError("cannot locate installed QSuite modules")
+    return roots[0]
+
+
+def report_old_code(current, state):
+    if not current.exists():
+        return
+    findings, status = [], None
+    try:
+        path = state / "baseline.json"
+        if path.stat().st_size > 65536:
+            raise ValueError("oversized baseline")
+        expected = json.loads(path.read_text())
+        if not isinstance(expected, dict) or not expected:
+            raise ValueError("invalid baseline")
+        for name, value in expected.items():
+            if (not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*\.py", name)
+                    or not isinstance(value, dict) or set(value) != {"sha256", "uid", "mode"}
+                    or not isinstance(value["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", value["sha256"])
+                    or type(value["uid"]) is not int or type(value["mode"]) is not int):
+                raise ValueError("invalid baseline")
+    except FileNotFoundError:
+        status = "missing"
+    except (OSError, ValueError, TypeError, RecursionError):
+        status = "unreadable"
+    if status is None:
+        try:
+            root = module_root(current)
+        except ValueError:
+            root = None
+        for name, value in expected.items():
+            try:
+                path = root / name
+                info = path.stat()
+                actual = {"sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                          "uid": info.st_uid, "mode": info.st_mode & 0o777}
+            except (OSError, TypeError):
+                actual = None
+            if actual != value:
+                findings.append(name)
+    report = state / "package-integrity.json"
+    if findings or status:
+        state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            previous = json.loads(report.read_text())
+        except (OSError, ValueError):
+            previous = {}
+        old = previous.get("modules", []) if isinstance(previous, dict) else []
+        old = [name for name in old if isinstance(name, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*\.py", name)] if isinstance(old, list) else []
+        data = {"modules": sorted(set(old + findings)), "baseline_status": status, "pending": True}
+        temporary = report.with_suffix(".new")
+        with temporary.open("w") as handle:
+            temporary.chmod(0o600)
+            json.dump(data, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(report)
+    messages = [f"QSuite baseline mismatch: {name}" for name in findings]
+    if status:
+        messages.append(f"QSuite old baseline {status}")
+    for message in messages:
+        print(message, flush=True)
+    if messages:
+        try:
+            subprocess.run(["/usr/bin/systemd-cat", "-t", "qsuite-package"],
+                           input="\n".join(messages), text=True, timeout=5, check=False)  # noqa: S603
+        except (OSError, subprocess.SubprocessError):
+            print("QSuite: journal delivery unavailable; durable integrity report retained", file=sys.stderr)
+
+
+def verified_baseline(wheel, runtime):
+    root = module_root(runtime)
+    with zipfile.ZipFile(io.BytesIO(wheel)) as archive:
+        tree = ast.parse(archive.read("qsuite/watchdog.py"))
+        modules = next(ast.literal_eval(node.value) for node in tree.body
+                       if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "MODULES" for t in node.targets))
+        result = {}
+        for name in modules:
+            if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*\.py", name):
+                raise ValueError("invalid wheel module name")
+            digest = hashlib.sha256(archive.read("qsuite/" + name)).hexdigest()
+            path = root / name
+            info = path.stat()
+            if (hashlib.sha256(path.read_bytes()).hexdigest() != digest
+                    or info.st_uid != 0 or info.st_mode & 0o022):
+                raise ValueError(f"installed code differs from verified wheel: {name}")
+            result[name] = {"sha256": digest, "uid": 0, "mode": info.st_mode & 0o777}
+    return result
+
+
+def write_baseline(state, baseline):
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = state / "baseline.new"
+    with temporary.open("w") as handle:
+        temporary.chmod(0o600)
+        json.dump(baseline, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+    temporary.replace(state / "baseline.json")
+
+
 def main():
     action = sys.argv[1]
     if action == "install" and len(sys.argv) > 2 and sys.argv[2] in {"abort-upgrade", "abort-remove", "abort-deconfigure"}:
@@ -200,8 +307,12 @@ def main():
     for name, expected in manifest.items():
         if Path(name).name != name or not name.endswith(".whl"):
             raise ValueError("invalid wheel manifest")
-        if hashlib.sha256((base / "wheelhouse" / name).read_bytes()).hexdigest() != expected:
+        content = (base / "wheelhouse" / name).read_bytes()
+        if hashlib.sha256(content).hexdigest() != expected:
             raise ValueError("wheel hash mismatch")
+        if name.startswith("qsuite-"):
+            verified_wheel = content
+    report_old_code(Path("/opt/qsuite/current"), STATE)
     destination = Path("/opt/qsuite") / version
     trusted_runtime_path(destination)
     runtime_directory(destination.parent)
@@ -242,15 +353,16 @@ def main():
         ],
         check=True,
     )  # noqa: S603
+    baseline = verified_baseline(verified_wheel, destination)
     current = destination.parent / "current"
     pending = destination.parent / "current.new"
     pending.unlink(missing_ok=True)
     pending.symlink_to(destination)
     pending.replace(current)
+    write_baseline(STATE, baseline)
     if Path("/run/systemd/system").exists():
         subprocess.run([str(venv / "bin/qsuite"), "install"], check=True)  # noqa: S603
-        subprocess.run([str(venv / "bin/qsuite-watchdog"), "--baseline-update"], check=True)  # noqa: S603
-        resume_units()
+        resume_units(STATE)
         (STATE / "maintenance.json").unlink(missing_ok=True)
 
 
