@@ -147,3 +147,50 @@ def test_websocket_viewer_rejection(client, app):
     with pytest.raises(WebSocketDisconnect):
         with client.websocket_connect("/api/v1/terminal", headers={"Origin": "http://testserver"}):
             pass
+
+
+def test_job_submission_write_lock_keeps_loop_responsive(app, monkeypatch):
+    import asyncio
+    import threading
+    from starlette.requests import Request
+    from qsuite.api import Operation
+    from .conftest import PASSWORD
+
+    async def fixture_broker(func, *args, **kwargs):
+        return func(*args, **kwargs)
+    monkeypatch.setattr("qsuite.api.run_in_threadpool", fixture_broker)
+    token, _ = app.state.auth.login("owner", PASSWORD, None, "LOCAL")
+    actor = app.state.auth.session(token)
+    handler = next(r.endpoint for r in app.routes if getattr(r, "path", None) == "/api/v1/backups/validate")
+    request = Request({"type": "http", "client": ("LOCAL", 1), "headers": []})
+    locked, release = threading.Event(), threading.Event()
+    def locker():
+        with app.state.db.connect() as c:
+            c.execute("BEGIN IMMEDIATE")
+            locked.set()
+            release.wait(2)
+    thread = threading.Thread(target=locker)
+    thread.start()
+    assert locked.wait(1)
+    async def scenario():
+        # Poll also when sandboxed cross-thread loop wakeups are unavailable.
+        loop = asyncio.get_running_loop()
+        def poll():
+            loop.call_later(0.01, poll)
+        poll()
+        submission = asyncio.create_task(handler(Operation(), request, actor))
+        try:
+            await asyncio.sleep(0.05)
+            assert not submission.done(), "SQLite write blocked the event loop"
+        finally:
+            release.set()
+            await submission
+            # Let the retained job task finish before closing the loop.
+            pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+            if pending:
+                await asyncio.gather(*pending)
+    try:
+        asyncio.run(scenario())
+    finally:
+        release.set()
+        thread.join()

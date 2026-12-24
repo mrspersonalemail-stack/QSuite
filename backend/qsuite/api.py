@@ -526,7 +526,7 @@ def create_app(settings: Settings, key: bytes, *, broker=helper_request, news_tr
                 )
             db.audit(actor["username"], address, operation, "failed", target)
 
-    def queue(operation, target, required, fresh, actor, address):
+    def persist_job(operation, target, required, actor, address):
         with db.connect() as c:
             c.execute("BEGIN IMMEDIATE")
             count = c.execute(
@@ -544,6 +544,10 @@ def create_app(settings: Settings, key: bytes, *, broker=helper_request, news_tr
                 (identifier, actor["user_id"], operation, int(time.time()), required),
             )
         db.audit(actor["username"], address, operation, "queued", target)
+        return identifier
+
+    async def queue(operation, target, required, fresh, actor, address):
+        identifier = await asyncio.to_thread(persist_job, operation, target, required, actor, address)
         task = asyncio.create_task(
             execute_job(identifier, operation, target, actor, address, fresh)
         )
@@ -568,7 +572,10 @@ def create_app(settings: Settings, key: bytes, *, broker=helper_request, news_tr
                     raise HTTPException(422, "service not allowlisted")
             elif operation not in {"security.scan", "security.baseline"} and body.target:
                 raise HTTPException(422, "operation does not accept parameters")
-            return queue(operation, body.target, required, fresh, actor, source(request))
+            submission = asyncio.create_task(queue(operation, body.target, required, fresh, actor, source(request)))
+            tasks.add(submission)
+            submission.add_done_callback(tasks.discard)
+            return await asyncio.shield(submission)
 
         app.add_api_route("/api/v1/" + path, handler, methods=["POST"], status_code=202, name=operation)
 
