@@ -229,10 +229,10 @@ def test_terminal_launcher_excludes_writable_home_from_imports(settings, tmp_pat
     monkeypatch.setattr(helper.os, "getgrouplist", lambda *args: [12345])
     real_popen = subprocess.Popen
     def launch(argv, **kwargs):
-        assert argv[1:3] == ["-P", "-m"]
+        assert argv[1:4] == ["-P", "-s", "-m"]
         assert kwargs["env"] == {"HOME": str(tmp_path), "USER": "terminal", "PATH": "/usr/bin:/bin", "TERM": "xterm-256color", "LANG": "C.UTF-8"}
         # Probe the same interpreter and environment without starting a terminal.
-        with real_popen([argv[0], "-P", "-c", "import sys, os; assert sys.flags.safe_path; assert os.getcwd() not in sys.path"], cwd=kwargs["cwd"], env=kwargs["env"]) as child:
+        with real_popen([argv[0], *argv[1:-2], "-c", "import sys, os, site; assert sys.flags.safe_path; assert sys.flags.no_user_site; assert not site.ENABLE_USER_SITE; assert os.getcwd() not in sys.path"], cwd=kwargs["cwd"], env=kwargs["env"]) as child:
             assert child.wait(timeout=5) == 0
         return SimpleNamespace()
     monkeypatch.setattr(helper.subprocess, "Popen", launch)
