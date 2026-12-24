@@ -116,13 +116,80 @@ def test_failed_download_keeps_cached_lists_and_kernel_sets(tmp_path, monkeypatc
     assert path.read_bytes() == before
 
 
-def test_ssh_management_peer_cannot_be_silently_blocked(monkeypatch):
-    monkeypatch.setattr(ng, "run", lambda *a, **k: SimpleNamespace(stdout="0 0 192.0.2.1:2222 8.8.8.8:54321\n"))
-    values = {"qng_deny4": [ipaddress.ip_network("8.8.8.8")], "qng_allow4": []}
-    with pytest.raises(ValueError, match="SSH peer"):
+def test_ssh_management_peer_cannot_be_silently_blocked(monkeypatch, feeds):
+    accepted, started = True, 999
+    processes = "123 1 4 sshd: owner [priv]\n"
+    address, local_port, peer_port = "8.8.8.8", 2200, 54321
+    journal_port = peer_port
+    calls = []
+    monkeypatch.setattr(ng.time, "time", lambda: 1000)
+    monkeypatch.setattr(ng.shutil, "which", lambda p, **kw: None)
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        program = argv[0].rsplit("/", 1)[-1]
+        if program == "systemctl":
+            return SimpleNamespace(stdout="LoadState=not-found\n", returncode=1)
+        if program == "ss" and "-Hlntp" in argv:
+            return SimpleNamespace(stdout="LISTEN 0 128 *:2200 *:*\n", returncode=0)
+        if program == "ss":
+            stdout = f"0 0 [::]:{local_port} [{address}]:{peer_port}\n"
+            if len(argv) > 4 and f":{local_port}" not in argv[-1].split():
+                stdout = ""
+            return SimpleNamespace(stdout=stdout, returncode=0)
+        if program == "ps":
+            return SimpleNamespace(stdout=processes, stderr="", returncode=0 if processes else 1)
+        assert program == "journalctl"
+        entry = {"MESSAGE": f"Accepted publickey for owner from {address} port {journal_port} ssh2",
+                 "_UID": "0", "_COMM": "sshd-session", "_PID": "123",
+                 "__REALTIME_TIMESTAMP": str(started * 1_000_000)}
+        return SimpleNamespace(stdout=json.dumps(entry) if accepted else "", stderr="", returncode=0 if accepted else 1)
+
+    monkeypatch.setattr(ng, "run", run)
+    for address in ("8.8.8.8", "2001:4860::1", "::ffff:8.8.8.8"):
+        with pytest.raises(ng.GuardError, match="SSH peer"):
+            ng.check_management(ng.sets(feeds, []))
+        ip = ipaddress.ip_address(address)
+        ng.check_management(ng.sets(feeds, [str(ip.ipv4_mapped if ip.version == 6 and ip.ipv4_mapped else ip)]))
+
+    assert [argv for argv in calls if argv[0] not in {"/usr/bin/ps", "/usr/bin/journalctl"}] == [
+        ["/usr/bin/ss", "-Hnt", "state", "established"]
+    ] * 6
+    journal_port += 1
+    ng.check_management(ng.sets(feeds, []))
+    journal_port = peer_port
+
+    accepted = False
+    ng.check_management(ng.sets(feeds, []))
+    processes += "124 123 1 sshd: owner@pts/0\n"
+    with pytest.raises(ng.GuardError, match="cannot verify SSH sessions"):
+        ng.check_management(ng.sets(feeds, []))
+    processes = processes.splitlines()[0] + "\n"
+    accepted, started = True, 990  # Record from a previous use of this PID.
+    ng.check_management(ng.sets(feeds, []))
+    local_port, peer_port = 40000, 443
+    processes = ""
+    ng.check_management(ng.sets(feeds, []))
+
+
+def test_ssh_session_titles_without_journal_records(monkeypatch, feeds):
+    def run(argv, **kwargs):
+        if argv[0] == "/usr/bin/ss":
+            return SimpleNamespace(stdout="0 0 192.0.2.1:22 8.8.8.8:54321\n")
+        if argv[0] == "/usr/bin/ps":
+            return SimpleNamespace(stdout=processes, returncode=0)
+        assert argv[0] == "/usr/bin/journalctl"
+        return SimpleNamespace(stdout="", stderr="", returncode=1)
+
+    monkeypatch.setattr(ng, "run", run)
+    values = ng.sets(feeds, [])
+    for title in ("sshd: owner", "sshd-session: owner@pts/0,pts/1"):
+        processes = f"123 1 4 sshd: owner [priv]\n124 123 1 {title}\n"
+        with pytest.raises(ng.GuardError, match="cannot verify SSH sessions"):
+            ng.check_management(values)
+    for title in ("sshd: owner [preauth]", "sshd-session: unknown [net]", "sshd: /usr/sbin/sshd -D [listener]"):
+        processes = f"124 1 1 {title}\n"
         ng.check_management(values)
-    values["qng_allow4"] = values["qng_deny4"]
-    ng.check_management(values)
 
 
 def test_offline_restore_lost_cache_keeps_ufw_bootable(monkeypatch):

@@ -13,6 +13,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from urllib.parse import urlsplit
 
 from .config import check_root_file, load
 from .package_config import atomic
+from .security import SSH_SENDERS, SUCCESS, SUCCESS_LAST
 
 ROOT = Path("/var/lib/qsecurity/network-guard")
 UFW = Path("/etc/ufw")
@@ -49,9 +51,9 @@ class SameOriginRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def run(argv, *, data=None, required=True):
+def run(argv, *, data=None, required=True, timeout=90):
     result = subprocess.run(  # noqa: S603 -- only fixed commands, validated IP literals and local paths
-        argv, input=data, text=True, capture_output=True, timeout=90,
+        argv, input=data, text=True, capture_output=True, timeout=timeout,
         env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"},
     )
     if required and result.returncode:
@@ -264,18 +266,72 @@ def status(settings):
     return result
 
 
+def ssh_address(host):
+    address = ipaddress.ip_address(host.strip("[]").split("%", 1)[0])
+    if address.version == 6 and address.ipv4_mapped:
+        return address.ipv4_mapped
+    return address
+
+
 def check_management(values):
-    # Never activate a feed that would cut off an established SSH management peer.
-    output = run(["/usr/bin/ss", "-Hnt", "state", "established", "( sport = :22 or sport = :2222 )"]).stdout
-    for line in output.splitlines():
-        peer = line.split()[3].rsplit(":", 1)[0].strip("[]")
-        address = ipaddress.ip_address(peer)
-        if address.version == 6 and address.ipv4_mapped:
-            address = address.ipv4_mapped
-        denied = any(address in n for n in values["qng_deny" + str(address.version)])
-        allowed = any(address in n for n in values["qng_allow" + str(address.version)])
-        if denied and not allowed:
-            raise GuardError("current SSH peer is listed; add a narrow VPN exception before enabling")
+    try:
+        output = run(["/usr/bin/ss", "-Hnt", "state", "established"], timeout=5).stdout
+        denied_peers = set()
+        for line in output.splitlines():
+            peer, port = line.split()[3].rsplit(":", 1)
+            address = ssh_address(peer)
+            if (any(address in n for n in values["qng_deny" + str(address.version)])
+                    and not any(address in n for n in values["qng_allow" + str(address.version)])):
+                denied_peers.add((address, int(port)))
+        if not denied_peers:
+            return
+
+        # The service cannot always inspect sshd's socket FDs. Match trusted
+        # authentication records to live processes and the established peer tuple.
+        observed_at = time.time()
+        processes = run(["/usr/bin/ps", "-C", ",".join(SSH_SENDERS), "-o", "pid=,ppid=,etimes=,args="],
+                        required=False, timeout=5)
+        if processes.returncode == 1 and not processes.stdout.strip() and not processes.stderr:
+            return  # ps returns 1 for an empty selection.
+        if processes.returncode:
+            raise ValueError("SSH process query failed")
+        started = {}
+        sessions = {}
+        for line in processes.stdout.splitlines():
+            pid, parent, elapsed, title = line.split(maxsplit=3)
+            started[str(int(pid))] = observed_at - int(elapsed) - 1
+            # A root ssh -N session keeps a [priv] title and needs a journal record.
+            if re.fullmatch(r"sshd(?:-session)?: [^ \[]+", title):
+                sessions[pid] = parent
+        journal = run(["/usr/bin/journalctl", "--boot", "--quiet", "--no-pager", "-o", "json",
+                       "--output-fields=MESSAGE,_UID,_COMM,_PID", "--grep=^Accepted ",
+                       "_UID=0", *(f"_COMM={name}" for name in SSH_SENDERS),
+                       *(f"_PID={pid}" for pid in started)], required=False, timeout=10)
+        # With --grep, no matching journal records is also exit status 1.
+        if journal.returncode and (journal.returncode != 1 or journal.stdout or journal.stderr):
+            raise ValueError("SSH journal query failed")
+        authenticated = set()
+        for line in journal.stdout.splitlines():
+            entry = json.loads(line)
+            pid = entry.get("_PID")
+            message = entry.get("MESSAGE")
+            if (pid not in started or entry.get("_UID") != "0" or entry.get("_COMM") not in SSH_SENDERS
+                    or not isinstance(message, str)
+                    or int(entry["__REALTIME_TIMESTAMP"]) / 1_000_000 < started[pid]):
+                continue
+            match = SUCCESS.fullmatch(message)
+            if match:
+                if SUCCESS_LAST.fullmatch(message).start(2) != match.start(2):
+                    raise ValueError("ambiguous authenticated SSH peer")
+                authenticated.add(pid)
+                if (ssh_address(match[2]), int(match[3])) in denied_peers:
+                    raise GuardError("current authenticated SSH peer is listed; add a narrow VPN exception before enabling")
+        if any(pid not in authenticated and parent not in authenticated for pid, parent in sessions.items()):
+            raise ValueError("authenticated SSH session has no matching journal record")
+    except GuardError:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, IndexError, subprocess.TimeoutExpired) as exc:
+        raise GuardError("cannot verify SSH sessions; check SSH logging before enabling VPN protection") from exc
 
 
 def execute(action):

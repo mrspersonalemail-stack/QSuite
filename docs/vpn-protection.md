@@ -45,8 +45,11 @@ allow/established rules, and silently **DROP** matches on every inbound port and
 protocol. Loopback and replies to host-initiated connections are preserved.
 An allow exception returns to normal UFW processing; it does not override other
 bans or grant access to otherwise closed ports. Existing UFW rules stay intact.
-An established SSH management peer matching the lists prevents activation until
-an administrator supplies an explicit narrow exception.
+An authenticated OpenSSH peer matching the lists prevents activation or refresh
+until an administrator supplies an explicit narrow exception. The check matches established
+TCP connections on any port to successful SSH authentication records in the
+local journal by peer address and client port. Keep OpenSSH success logging
+enabled for this check.
 
 ## Updates and recovery
 
