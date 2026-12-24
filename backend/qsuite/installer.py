@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import errno
 import hashlib
 import json
@@ -19,6 +20,7 @@ from cryptography.fernet import Fernet
 
 from .config import Settings, check_root_file, load
 from .db import Database
+from .package_config import config_lock
 
 
 MAX_PACKAGE_BYTES = 1024**3
@@ -77,9 +79,11 @@ def install(units: str, dry_run=False, component="qsuite"):
         Path(directory).mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod("/etc/qsuite", 0o755)  # noqa: S103 -- non-secret config; secrets subdirectory is 0700
     config = Path("/etc/qsuite/config.toml")
-    if not config.exists():
-        shutil.copyfile(Path(__file__).parent / "defaults/config.toml", config)
-        os.chmod(config, 0o644)
+    with config_lock(config) as path:
+        if not path.exists():
+            shutil.copyfile(Path(__file__).parent / "defaults/config.toml", path)
+            os.chmod(path, 0o644)
+        settings = load(path, privileged=True)
     key = Path("/etc/qsuite/secrets/auth-key")
     if not key.exists():
         fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -92,7 +96,6 @@ def install(units: str, dry_run=False, component="qsuite"):
     for path in Path(units).glob("*.timer"):
         shutil.copyfile(path, Path("/etc/systemd/system") / path.name)
     # Only installation-approved timer drop-ins can become writable in the broker sandbox.
-    settings = load(config, privileged=True)
     dropin = Path("/etc/systemd/system/qsuite-helper.service.d")
     dropin.mkdir(mode=0o755, exist_ok=True)
     writable = ["/etc/qsuite"]
@@ -116,6 +119,11 @@ def change_access(config_path: str, mode: str, dry_run=False, *, bind=None, orig
     if os.geteuid() != 0:
         raise ValueError("access changes require local root authentication")
     path = Path(config_path)
+    with (nullcontext(path) if dry_run else config_lock(path)) as path:
+        return _change_access(path, mode, dry_run, bind=bind, origin=origin, cert=cert, key=key)
+
+
+def _change_access(path: Path, mode: str, dry_run: bool, *, bind, origin, cert, key):
     settings = load(path, privileged=True)
     changes = {"access": mode, "bind": "127.0.0.1" if mode == "lan" else bind or settings.bind}
     changes.update(
@@ -183,7 +191,11 @@ def change_access(config_path: str, mode: str, dry_run=False, *, bind=None, orig
 def change_trust(config_path: str, required: bool):
     if os.geteuid() != 0:
         raise ValueError("TLS policy changes require privileged helper")
-    path = Path(config_path)
+    with config_lock(Path(config_path)) as path:
+        return _change_trust(path, required)
+
+
+def _change_trust(path: Path, required: bool):
     settings = load(path, privileged=True)
     if required and settings.access == "wan":
         if not settings.tls_cert:

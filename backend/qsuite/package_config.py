@@ -1,16 +1,33 @@
 """Root-owned typed configuration, optimistic preview and rollback on verification failure."""
 
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import tempfile
 import time
 import re
 
 from .config import Settings, check_root_file, load
 from .packages import CONFIG_MODELS
+
+
+@contextmanager
+def config_lock(path: Path):
+    parent = path.parent.resolve(strict=True)
+    check_root_file(parent)
+    fd = os.open(parent / ".package-config.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError("configuration lock must be a root-owned regular file and not group/world writable")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield parent / path.name
+    finally:
+        os.close(fd)
 
 
 def toml(values):
@@ -117,6 +134,13 @@ def proposal(settings, package, values):
 
 def operation(config_path, request, apply=False, *, runner=None, timer_root=Path("/etc/systemd/system")):
     path = Path(config_path)
+    if apply:
+        with config_lock(path) as locked_path:
+            return _operation(locked_path, request, apply, runner, timer_root)
+    return _operation(path, request, apply, runner, timer_root)
+
+
+def _operation(path, request, apply, runner, timer_root):
     settings = load(path, privileged=True)
     if not isinstance(request, dict) or set(request) - {"package", "values", "expected"}:
         raise ValueError("invalid configuration request")
@@ -164,85 +188,80 @@ def operation(config_path, request, apply=False, *, runner=None, timer_root=Path
         from .installer import command
 
         runner = command
-    lockpath = path.parent / ".package-config.lock"
-    if lockpath.exists():
-        check_root_file(lockpath)
-    with lockpath.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        # Recheck under lock; never overwrite concurrent owner edits.
-        if (
-            path.read_text() != config_before
-            or (state_path.read_text() if state_path.exists() else None) != state_before
-            or (dropin.read_text() if dropin and dropin.exists() else None) != dropin_before
-            or (perf_path.read_text() if perf_path and perf_path.exists() else None) != perf_before
-        ):
-            raise ValueError("configuration changed; preview again")
-        backup = path.parent / ("config.pre-package-" + str(time.time_ns()) + ".toml")
-        atomic(backup, config_before, 0o600)
-        bundle = backup.with_suffix(".bundle")
-        bundle.mkdir(mode=0o700)
-        saved = []
-        for n, (target, contents) in enumerate(
-            (
-                (path, config_before),
-                (state_path, state_before),
-                (dropin, dropin_before),
-                (perf_path, perf_before),
+    # Recheck under lock; never overwrite concurrent owner edits.
+    if (
+        path.read_text() != config_before
+        or (state_path.read_text() if state_path.exists() else None) != state_before
+        or (dropin.read_text() if dropin and dropin.exists() else None) != dropin_before
+        or (perf_path.read_text() if perf_path and perf_path.exists() else None) != perf_before
+    ):
+        raise ValueError("configuration changed; preview again")
+    backup = path.parent / ("config.pre-package-" + str(time.time_ns()) + ".toml")
+    atomic(backup, config_before, 0o600)
+    bundle = backup.with_suffix(".bundle")
+    bundle.mkdir(mode=0o700)
+    saved = []
+    for n, (target, contents) in enumerate(
+        (
+            (path, config_before),
+            (state_path, state_before),
+            (dropin, dropin_before),
+            (perf_path, perf_before),
+        )
+    ):
+        if target:
+            saved.append({"destination": str(target), "file": str(n) if contents is not None else None})
+            if contents is not None:
+                atomic(bundle / str(n), contents, 0o600)
+    atomic(bundle / "manifest.json", json.dumps(saved, indent=2), 0o600)
+    try:
+        atomic(path, toml(proposed.model_dump()))
+        if perf_path:
+            check_root_file(perf_path.parent)
+            atomic(perf_path, json.dumps({"history_days": after["history_days"]}), 0o600)
+        if package == "qbackup":
+            state = json.loads(state_before or "{}")
+            state[package] = after
+            atomic(state_path, json.dumps(state))
+        if timer:
+            dropin.parent.mkdir(mode=0o755, exist_ok=True)
+            check_root_file(dropin.parent)
+            text = "[Timer]\n"
+            text += (
+                ("OnCalendar=\nOnCalendar=" + after["validation_schedule"] + "\n")
+                if package == "qbackup"
+                else ("OnUnitActiveSec=\nOnUnitActiveSec=" + str(after["sample_seconds"]) + "s\n")
             )
-        ):
-            if target:
-                saved.append({"destination": str(target), "file": str(n) if contents is not None else None})
-                if contents is not None:
-                    atomic(bundle / str(n), contents, 0o600)
-        atomic(bundle / "manifest.json", json.dumps(saved, indent=2), 0o600)
-        try:
-            atomic(path, toml(proposed.model_dump()))
-            if perf_path:
-                check_root_file(perf_path.parent)
-                atomic(perf_path, json.dumps({"history_days": after["history_days"]}), 0o600)
-            if package == "qbackup":
-                state = json.loads(state_before or "{}")
-                state[package] = after
-                atomic(state_path, json.dumps(state))
-            if timer:
-                dropin.parent.mkdir(mode=0o755, exist_ok=True)
-                check_root_file(dropin.parent)
-                text = "[Timer]\n"
-                text += (
-                    ("OnCalendar=\nOnCalendar=" + after["validation_schedule"] + "\n")
-                    if package == "qbackup"
-                    else ("OnUnitActiveSec=\nOnUnitActiveSec=" + str(after["sample_seconds"]) + "s\n")
-                )
-                atomic(dropin, text)
-                runner(["/usr/bin/systemctl", "daemon-reload"])
-                runner(["/usr/bin/systemctl", "restart", timer])
-                runner(["/usr/bin/systemctl", "is-active", "--quiet", timer])
-            validated = load(path, privileged=True)
-            if current(validated, package) != after:
-                raise ValueError("persisted configuration failed verification")
-            if package == "qsecurity" and any(k in result["changes"] for k in ("vpn_protection_enabled", "vpn_allow_cidrs")):
-                runner(["/usr/bin/systemctl", "start", "qsuite-network-guard.service"])
-        except BaseException:
-            atomic(path, config_before)
-            if perf_path:
-                if perf_before is not None:
-                    atomic(perf_path, perf_before, 0o600)
-                else:
-                    perf_path.unlink(missing_ok=True)
-            if state_before is not None:
-                atomic(state_path, state_before)
-            elif state_path.exists():
-                state_path.unlink()
-            if dropin:
-                if dropin_before is not None:
-                    atomic(dropin, dropin_before)
-                else:
-                    dropin.unlink(missing_ok=True)
-                runner(["/usr/bin/systemctl", "daemon-reload"])
-                runner(["/usr/bin/systemctl", "restart", timer])
-            if package == "qsecurity" and any(k in result["changes"] for k in ("vpn_protection_enabled", "vpn_allow_cidrs")):
-                runner(["/usr/bin/systemctl", "start", "qsuite-network-guard.service"])
-            raise
+            atomic(dropin, text)
+            runner(["/usr/bin/systemctl", "daemon-reload"])
+            runner(["/usr/bin/systemctl", "restart", timer])
+            runner(["/usr/bin/systemctl", "is-active", "--quiet", timer])
+        validated = load(path, privileged=True)
+        if current(validated, package) != after:
+            raise ValueError("persisted configuration failed verification")
+        if package == "qsecurity" and any(k in result["changes"] for k in ("vpn_protection_enabled", "vpn_allow_cidrs")):
+            runner(["/usr/bin/systemctl", "start", "qsuite-network-guard.service"])
+    except BaseException:
+        atomic(path, config_before)
+        if perf_path:
+            if perf_before is not None:
+                atomic(perf_path, perf_before, 0o600)
+            else:
+                perf_path.unlink(missing_ok=True)
+        if state_before is not None:
+            atomic(state_path, state_before)
+        elif state_path.exists():
+            state_path.unlink()
+        if dropin:
+            if dropin_before is not None:
+                atomic(dropin, dropin_before)
+            else:
+                dropin.unlink(missing_ok=True)
+            runner(["/usr/bin/systemctl", "daemon-reload"])
+            runner(["/usr/bin/systemctl", "restart", timer])
+        if package == "qsecurity" and any(k in result["changes"] for k in ("vpn_protection_enabled", "vpn_allow_cidrs")):
+            runner(["/usr/bin/systemctl", "start", "qsuite-network-guard.service"])
+        raise
     return result | {
         "applied": True,
         "verified": True,

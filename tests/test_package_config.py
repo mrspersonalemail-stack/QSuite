@@ -1,5 +1,7 @@
 import json
+import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,6 +14,17 @@ from qsuite.packages import registry
 def config_path(tmp_path, settings, monkeypatch):
     monkeypatch.setattr(package_config, "check_root_file", lambda p: None)
     monkeypatch.setattr("qsuite.config.check_root_file", lambda p: None)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    lockpath = tmp_path / ".package-config.lock"
+    fstat = os.fstat
+
+    def root_lock_stat(fd):
+        info = fstat(fd)
+        if lockpath.exists() and os.path.samestat(info, lockpath.stat()):
+            return SimpleNamespace(st_uid=0, st_mode=info.st_mode)
+        return info
+
+    monkeypatch.setattr(os, "fstat", root_lock_stat)
     path = tmp_path / "config.toml"
     settings = settings.model_copy(update={"package_dir": str(tmp_path / "packages.d")})
     path.write_text(package_config.toml(settings.model_dump()))
@@ -161,3 +174,115 @@ def test_public_maintenance_configuration_rejects_diagnostics(config_path):
             config_path,
             {"package": "qmaintenance", "values": {"maintenance_message": "SSH compromised 192.0.2.4"}},
         )
+
+
+@pytest.mark.parametrize("first", ["package", "access", "trust"])
+def test_config_writers_serialize_verification_and_rollback(config_path, tmp_path, monkeypatch, first):
+    import fcntl
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from qsuite import installer
+
+    initial = load(config_path).model_dump()
+    initial["require_trusted_tls"] = False
+    initial["integration"]["package_timers"] = {"qperf": "fixture.timer"}
+    config_path.write_text(package_config.toml(initial))
+    original = config_path.read_bytes()
+    values = package_config.current(load(config_path), "qperf") | {"sample_seconds": 600}
+    request = {"package": "qperf", "values": values}
+    preview = package_config.operation(config_path, request, timer_root=tmp_path)
+    paused, resume, second_attempted = Event(), Event(), Event()
+    lockpath = config_path.parent / ".package-config.lock"
+    flock = fcntl.flock
+    failed_service = "fixture.timer" if first == "package" else "qsuite-agent.service"
+
+    def watch_flock(fd, mode):
+        try:
+            flock(fd, mode | fcntl.LOCK_NB)
+        except BlockingIOError:
+            second_attempted.set()
+            flock(fd, mode)
+
+    monkeypatch.setattr(fcntl, "flock", watch_flock)
+
+    def pause():
+        paused.set()
+        assert resume.wait(3)
+
+    def runner(argv):
+        if first != "trust" and argv[-1] == failed_service:
+            if "is-active" in argv:
+                pause()
+                raise OSError("fixture verification failed")
+            if paused.is_set() and "restart" in argv:
+                assert config_path.read_bytes() == original
+                with lockpath.open("rb") as lock, pytest.raises(BlockingIOError):
+                    flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def trust_load(*args, **kwargs):
+        settings = load(*args, **kwargs)
+        if first == "trust":
+            pause()
+        return settings
+
+    monkeypatch.setattr(installer, "command", runner)
+    monkeypatch.setattr(installer, "load", trust_load)
+    operations = {
+        "package": lambda: package_config.operation(
+            config_path, request | {"expected": preview["expected"]}, True, runner=runner, timer_root=tmp_path
+        ),
+        "access": lambda: installer.change_access(str(config_path), "lan", origin="http://localhost"),
+        "trust": lambda: installer.change_trust(str(config_path), True),
+    }
+    second = "trust" if first == "package" else "package"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        before = pool.submit(operations[first])
+        try:
+            assert paused.wait(3)
+            after = pool.submit(operations[second])
+            after.add_done_callback(lambda _: second_attempted.set())
+            assert second_attempted.wait(3)
+            assert not after.done(), "second config writer bypassed the lock"
+        finally:
+            resume.set()
+        if first == "trust":
+            assert before.result(timeout=3)["require_trusted_tls"]
+            with pytest.raises(ValueError, match="preview again"):
+                after.result(timeout=3)
+        else:
+            with pytest.raises(OSError, match="fixture verification failed"):
+                before.result(timeout=3)
+            assert after.result(timeout=3)["verified" if second == "package" else "require_trusted_tls"]
+    settings = load(config_path)
+    assert settings.require_trusted_tls == (first != "access")
+    assert settings.sample_seconds == (600 if first == "access" else initial["sample_seconds"])
+    assert settings.origin == initial["origin"]
+
+
+def test_install_loads_config_under_lock(config_path, tmp_path, monkeypatch):
+    import fcntl
+    import platform
+
+    from qsuite import installer
+
+    class ConfigLoaded(Exception):
+        pass
+
+    def load_locked(path, *, privileged):
+        assert path == config_path and privileged
+        with (path.parent / ".package-config.lock").open("a") as lock, pytest.raises(BlockingIOError):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        raise ConfigLoaded
+
+    (tmp_path / "system").mkdir()
+    monkeypatch.setattr(platform, "freedesktop_os_release", lambda: {"ID": "debian"})
+    monkeypatch.setattr(installer, "Path", lambda path: tmp_path / Path(path).name)
+    monkeypatch.setattr(installer, "check_root_file", lambda path: None)
+    monkeypatch.setattr(installer.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=100, pw_gid=100))
+    monkeypatch.setattr(installer.os, "chown", lambda *args: None)
+    monkeypatch.setattr(installer.os, "chmod", lambda *args: None)
+    monkeypatch.setattr(installer, "load", load_locked)
+    monkeypatch.setattr(installer, "command", lambda argv: pytest.fail(f"unexpected command: {argv}"))
+    with pytest.raises(ConfigLoaded):
+        installer.install(str(tmp_path))
