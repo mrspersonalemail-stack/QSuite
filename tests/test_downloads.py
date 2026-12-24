@@ -33,7 +33,7 @@ def download_app(archive):
     def broker(s, operation, target="", **kwargs):
         if operation == "backup.open":
             result, fd = archive_descriptor(s, target)
-            opened.append(fd)
+            opened.append((fd, os.fstat(fd)))
             return result, fd
         return {}
 
@@ -44,9 +44,13 @@ def download_app(archive):
 
 
 def assert_closed(descriptors):
-    for fd in descriptors:
-        with pytest.raises(OSError):
-            os.fstat(fd)
+    for fd, original in descriptors:
+        try:
+            current = os.fstat(fd)
+        except OSError:
+            continue
+        assert (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino)
+    descriptors.clear()
 
 
 @pytest.mark.parametrize("header,expected", [("bytes=0-3", (0, 3)), ("bytes=8-", (8, 9)), ("bytes=-3", (7, 9)), ("bytes=-99", (0, 9)), ("bytes=0-99", (0, 9))])
@@ -171,6 +175,7 @@ def test_wan_download_requires_mfa(archive):
 @pytest.mark.parametrize("failure", ["disconnect", "cancel", "send_error"])
 async def test_response_releases_descriptor_and_slot_on_transport_failure(tmp_path, failure):
     fd = os.open(tmp_path / "fixture", os.O_CREAT | os.O_RDWR, 0o600)
+    descriptor = (fd, os.fstat(fd))
     released = []
 
     def release():
@@ -196,7 +201,7 @@ async def test_response_releases_descriptor_and_slot_on_transport_failure(tmp_pa
     except (asyncio.CancelledError, OSError, BaseExceptionGroup):
         pass
     assert released == [True]
-    assert_closed([fd])
+    assert_closed([descriptor])
 
 
 def test_archive_mutation_aborts_stream_and_closes_descriptor(download_app, monkeypatch):
@@ -233,7 +238,7 @@ def test_open_revision_mismatch_rejected_before_stream(archive):
     def broker(s, operation, target="", **kwargs):
         if operation == "backup.open":
             info, fd = archive_descriptor(s, target)
-            descriptors.append(fd)
+            descriptors.append((fd, os.fstat(fd)))
             path.write_bytes(path.read_bytes() + b"changed")
             return info, fd
         return {}
