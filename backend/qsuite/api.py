@@ -711,12 +711,15 @@ def create_app(settings: Settings, key: bytes, *, broker=helper_request, news_tr
             async def input_stream():
                 nonlocal last_input
                 while True:
-                    data = await websocket.receive_text()
-                    if len(data.encode()) > 4096:
+                    message = await websocket.receive()
+                    if message["type"] == "websocket.disconnect":
+                        raise WebSocketDisconnect(message.get("code", 1000))
+                    data, control = message.get("bytes"), message.get("text")
+                    if len(data if control is None else control.encode()) > 4096:
                         raise AuthError("terminal frame too large")
-                    # Resize controls are structured. All other data goes only to the unprivileged PTY.
-                    if data.startswith('{"resize":'):
-                        resize = json.loads(data)
+                    # Binary frames go only to the unprivileged PTY. Text frames are structured controls.
+                    if control is not None:
+                        resize = json.loads(control)
                         if set(resize) != {"resize"} or len(resize["resize"]) != 2:
                             raise AuthError("invalid resize")
                         rows, cols = resize["resize"]
@@ -729,7 +732,7 @@ def create_app(settings: Settings, key: bytes, *, broker=helper_request, news_tr
                             raise AuthError("invalid terminal dimensions")
                         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
                     else:
-                        await write_input(data.encode())
+                        await write_input(data)
                     last_input = time.monotonic()
 
             async def limits():

@@ -126,6 +126,7 @@ const pages = {
  }
 };
 // The server rejects frames above 4096 UTF-8 bytes. encodeInto never splits a code point.
-function terminalFrames(data){const encoder=new TextEncoder(),frames=[];while(data){const {read}=encoder.encodeInto(data,new Uint8Array(4096));frames.push(data.slice(0,read));data=data.slice(read);}return frames;}
+// Input is always sent as binary frames; the server reads text frames as controls.
+function terminalFrames(data){const encoder=new TextEncoder(),frames=[];while(data){const buffer=new Uint8Array(4096),{read,written}=encoder.encodeInto(data,buffer);frames.push(buffer.subarray(0,written));data=data.slice(read);}return frames;}
 function closeTerminal(){if(terminalSocket){terminalSocket.close();terminalSocket=null;}if(terminalView){terminalView.dispose();terminalView=null;}}
 window.addEventListener("pagehide",closeTerminal);

@@ -1,6 +1,8 @@
 import asyncio
+import fcntl
 import json
 import os
+import struct
 import threading
 import time
 import tty
@@ -482,7 +484,7 @@ def test_terminal_output_survives_a_slow_consumer(pty_terminal, monkeypatch):
 
 
 def paste_messages(payload):
-    return [{"type": "websocket.receive", "text": payload[i : i + 4096].decode()} for i in range(0, len(payload), 4096)]
+    return [{"type": "websocket.receive", "bytes": payload[i : i + 4096]} for i in range(0, len(payload), 4096)]
 
 
 def test_terminal_paste_reaches_a_slow_child_intact(pty_terminal):
@@ -575,3 +577,36 @@ def test_terminal_child_exit_with_input_pending_keeps_output(pty_terminal, monke
     asyncio.run(scenario())
     assert b"".join(m.get("bytes", b"") for m in sent) == b"".join(b"%07d\n" % i for i in range(20))
     assert events.count("add_writer") < 10
+
+
+def test_terminal_input_that_looks_like_a_control_stays_input(pty_terminal, monkeypatch):
+    typed = b'{"resize":[10,20]} is pasted text'
+    written, sizes = [], []
+    real_write, real_ioctl = os.write, fcntl.ioctl
+
+    def write(fd, data):
+        if fd == pty_terminal.master:
+            written.append(bytes(data))
+        return real_write(fd, data)
+
+    def ioctl(fd, request, argument):
+        sizes.append(struct.unpack("HHHH", argument)[:2])
+        return real_ioctl(fd, request, argument)
+
+    async def send(message):
+        pass
+
+    monkeypatch.setattr("qsuite.api.os.write", write)
+    monkeypatch.setattr("qsuite.api.fcntl.ioctl", ioctl)
+    asyncio.run(
+        pty_terminal.serve(
+            send,
+            {"type": "websocket.receive", "bytes": typed},
+            {"type": "websocket.receive", "text": '{"resize":[30,100]}'},
+            # A tab still running the 1.1.0 page sends keystrokes as text: close, never run them.
+            {"type": "websocket.receive", "text": "id\n"},
+            {"type": "websocket.receive", "bytes": b"after close"},
+        )
+    )
+    assert written == [typed]
+    assert sizes == [(30, 100)]

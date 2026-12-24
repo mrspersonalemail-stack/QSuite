@@ -93,6 +93,7 @@ async function terminalFixture() {
   vm.createContext(sandbox);
   vm.runInContext('var terminalSocket=null,terminalView=null;\n'+helpers+'\nvar pages={'+page+'};',sandbox);
   await sandbox.pages.terminal();await open();
+  vm.runInContext('terminalSocket.onopen()',sandbox);
   return {sent,type:data=>{sent.length=0;type(data);return sent;}};
 }
 
@@ -110,4 +111,12 @@ test('terminal splits a large paste into frames the server accepts',async()=>{
     assert.equal(frames.map(frame=>new TextDecoder('utf-8',{fatal:true}).decode(frame)).join(''),text);
   }
   assert.deepEqual(Array.from(type('a'.repeat(4092)+'\u{1f600}'),size),[4096]);
+});
+
+test('terminal sends the ticket as text and all input as binary frames',async()=>{
+  const {sent,type}=await terminalFixture();
+  assert.deepEqual(sent,['ticket']);
+  const frames=type('{"resize":[1,1]}');
+  assert.equal(frames.length,1);assert.ok(ArrayBuffer.isView(frames[0]));
+  assert.equal(Buffer.from(frames[0]).toString(),'{"resize":[1,1]}');
 });
