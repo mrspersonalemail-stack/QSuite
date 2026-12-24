@@ -234,12 +234,22 @@ class Auth:
             )
         self.db.audit(session["username"], source, "reauthenticate", "success")
 
+    @staticmethod
+    def require_live_session(c, session):
+        if not c.execute(
+            "SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id "
+            "WHERE s.token_hash=? AND s.user_id=? AND u.enabled=1",
+            (session["token_hash"], session["user_id"]),
+        ).fetchone():
+            raise AuthError("session expired")
+
     def enroll(self, session: dict):
         self.fresh(session)
         if session["mfa"]:
             raise AuthError("2FA already enabled")
         with self.db.connect() as c:
             c.execute("BEGIN IMMEDIATE")
+            self.require_live_session(c, session)
             user = c.execute("SELECT totp,totp_pending,must_change FROM users WHERE id=?", (session["user_id"],)).fetchone()
             if user and user["must_change"]:
                 raise AuthError("change password before enrolling 2FA")
@@ -265,6 +275,7 @@ class Auth:
         self.allow_attempt("totp-enrollment:" + str(session["user_id"]))
         with self.db.connect() as c:
             c.execute("BEGIN IMMEDIATE")
+            self.require_live_session(c, session)
             user = c.execute(
                 "SELECT totp_pending,totp,must_change FROM users WHERE id=?", (session["user_id"],)
             ).fetchone()

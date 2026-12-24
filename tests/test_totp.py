@@ -382,3 +382,40 @@ def test_password_replacement_rotates_pending_and_preserves_confirmed_totp(app, 
     clock[0] += 30
     token, _ = auth.login("enrolling", PASSWORD + "newer", second.at(clock[0]), "LOCAL")
     assert auth.session(token)["mfa"]
+
+
+@pytest.mark.parametrize("revocation", ["password", "revoke_all", "disable", "disabled_row", "wrong_user"])
+@pytest.mark.parametrize("method", ["enroll", "confirm_enrollment"])
+def test_revoked_session_snapshot_cannot_enroll(app, clock, revocation, method):
+    from starlette.requests import Request
+    from qsuite.accounts import AccountChange
+
+    auth, db = app.state.auth, app.state.db
+    auth.create_user("enrolling", PASSWORD, "helper")
+    token, _ = auth.login("enrolling", PASSWORD, None, "LOCAL")
+    stale = auth.session(token)
+    totp = pyotp.parse_uri(auth.enroll(stale))
+    owner_token, _ = auth.login("owner", PASSWORD, None, "OWNER")
+    owner = auth.session(owner_token)
+    request = Request({"type": "http", "client": ("LOCAL", 1), "headers": []})
+    def endpoint(path):
+        return next(r.endpoint for r in app.routes if getattr(r, "path", None) == path)
+    if revocation == "password":
+        auth.password_change(stale, PASSWORD, PASSWORD + "new", None, "LOCAL")
+    elif revocation == "revoke_all":
+        endpoint("/api/v1/users/{identifier}/sessions/revoke")(stale["user_id"], request, owner)
+    elif revocation == "disable":
+        endpoint("/api/v1/users/{identifier}")(stale["user_id"], AccountChange(enabled=False), request, owner)
+    elif revocation == "disabled_row":
+        with db.connect() as c:
+            c.execute("UPDATE users SET enabled=0 WHERE id=?", (stale["user_id"],))
+    else:
+        stale = stale | {"token_hash": owner["token_hash"]}
+    before = db.rows("SELECT totp,totp_pending,totp_last FROM users WHERE id=?", (stale["user_id"],))
+    with pytest.raises(AuthError, match="^session expired$"):
+        if method == "enroll":
+            auth.enroll(stale)
+        else:
+            auth.confirm_enrollment(stale, totp.at(clock[0]))
+    assert db.rows("SELECT totp,totp_pending,totp_last FROM users WHERE id=?", (stale["user_id"],)) == before
+    assert not db.rows("SELECT * FROM recovery WHERE user_id=?", (stale["user_id"],))
