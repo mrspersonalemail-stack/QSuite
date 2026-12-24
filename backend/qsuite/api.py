@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import sqlite3
 import struct
 import termios
@@ -687,6 +688,26 @@ def create_app(settings: Settings, key: bytes, *, broker=helper_request, news_tr
                     if not eof:
                         loop.add_reader(master, ready)
 
+            async def write_input(data):
+                view = memoryview(data)
+                while view:
+                    try:
+                        view = view[os.write(master, view) :]
+                    except (BlockingIOError, InterruptedError):
+                        hangup = select.poll()
+                        hangup.register(master, 0)
+                        if hangup.poll(0):
+                            return  # Child gone: waiting would spin. output() still drains and ends the session.
+                        # A child that stops reading stalls only this task; limits() still ends the session.
+                        # shortcut: input is not read ahead meanwhile, so a disconnect can go unnoticed until the
+                        # idle limit and keepalive pongs wait; add a bounded read-ahead buffer if that bites.
+                        writable = loop.create_future()
+                        loop.add_writer(master, lambda f: f.done() or f.set_result(None), writable)
+                        try:
+                            await writable
+                        finally:
+                            loop.remove_writer(master)
+
             async def input_stream():
                 nonlocal last_input
                 while True:
@@ -708,7 +729,7 @@ def create_app(settings: Settings, key: bytes, *, broker=helper_request, news_tr
                             raise AuthError("invalid terminal dimensions")
                         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
                     else:
-                        os.write(master, data.encode())
+                        await write_input(data.encode())
                     last_input = time.monotonic()
 
             async def limits():

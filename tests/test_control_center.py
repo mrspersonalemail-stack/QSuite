@@ -479,3 +479,99 @@ def test_terminal_output_survives_a_slow_consumer(pty_terminal, monkeypatch):
     assert interrupted
     assert b"".join(m.get("bytes", b"") for m in sent) == payload
     assert sent[-1]["type"] == "websocket.close" and sent[-1]["code"] == 1000
+
+
+def paste_messages(payload):
+    return [{"type": "websocket.receive", "text": payload[i : i + 4096].decode()} for i in range(0, len(payload), 4096)]
+
+
+def test_terminal_paste_reaches_a_slow_child_intact(pty_terminal):
+    payload = b"".join(b"%07d\n" % i for i in range(12_800))  # 100 KiB
+    received = bytearray()
+
+    def child(slave):
+        time.sleep(0.3)  # Not reading yet, so the PTY buffer fills.
+        try:
+            while len(received) < len(payload) and (chunk := os.read(slave, 1024)):
+                received.extend(chunk)
+        except OSError:
+            pass  # The session ended early and closed the master.
+        finally:
+            os.close(slave)
+
+    async def send(message):
+        pass
+
+    slave, pty_terminal.slave = pty_terminal.slave, None
+    thread = threading.Thread(target=child, args=(slave,), daemon=True)
+    thread.start()
+    asyncio.run(pty_terminal.serve(send, *paste_messages(payload)))
+    thread.join(5)
+    assert bytes(received) == payload
+
+
+def watch_descriptor(monkeypatch, master, events):
+    """Record when the handler registers, unregisters and closes the PTY master."""
+    loop, real_close = asyncio.get_running_loop(), os.close
+
+    def record(name, real):
+        def call(fd, *args):
+            if fd == master:
+                events.append(name)
+            return real(fd, *args)
+
+        return call
+
+    for name in ("add_writer", "remove_writer", "remove_reader"):
+        monkeypatch.setattr(loop, name, record(name, getattr(loop, name)))
+    monkeypatch.setattr("qsuite.api.os.close", record("close", real_close))
+
+
+def test_terminal_limits_end_a_session_whose_child_never_reads(pty_terminal, monkeypatch):
+    events, offset, sent = [], [0], []
+    real_sleep, real_monotonic = asyncio.sleep, time.monotonic
+
+    async def send(message):
+        sent.append(message)
+
+    async def scenario():
+        watch_descriptor(monkeypatch, pty_terminal.master, events)
+        monkeypatch.setattr("qsuite.api.asyncio.sleep", lambda d: real_sleep(0.01 if d == 5 else d))
+        monkeypatch.setattr(
+            "qsuite.api.time", SimpleNamespace(time=time.time, monotonic=lambda: real_monotonic() + offset[0])
+        )
+        # Expire the idle limit only after the input write has had time to stall.
+        asyncio.get_running_loop().call_later(0.3, offset.__setitem__, 0, 3600)
+        await pty_terminal.serve(send, *paste_messages(b"x\n" * 50_000))
+
+    asyncio.run(scenario())
+    assert sent[-1]["type"] == "websocket.close" and sent[-1]["code"] == 1000
+    assert offset == [3600]  # Ended by the limit, not by a failed write.
+    assert 1 <= events.count("add_writer") < 10  # Waiting, not spinning.
+    assert events[-3:] == ["remove_writer", "remove_reader", "close"]
+
+
+def test_terminal_child_exit_with_input_pending_keeps_output(pty_terminal, monkeypatch):
+    events, sent = [], []
+
+    def child(slave):
+        time.sleep(0.1)
+        for i in range(20):  # More separate reads than the queue holds.
+            os.write(slave, b"%07d\n" % i)
+            time.sleep(0.01)
+        os.close(slave)  # Exits without ever reading its input.
+
+    async def send(message):
+        if message["type"] == "websocket.send" and not any("bytes" in m for m in sent):
+            await asyncio.sleep(0.6)  # Still stalled when the child exits.
+        sent.append(message)
+
+    async def scenario():
+        watch_descriptor(monkeypatch, pty_terminal.master, events)
+        slave, pty_terminal.slave = pty_terminal.slave, None
+        threading.Thread(target=child, args=(slave,), daemon=True).start()
+        await pty_terminal.serve(send, *paste_messages(b"x\n" * 50_000))
+
+    asyncio.run(scenario())
+    assert b"".join(m.get("bytes", b"") for m in sent) == b"".join(b"%07d\n" % i for i in range(20))
+    assert events.count("add_writer") < 10
