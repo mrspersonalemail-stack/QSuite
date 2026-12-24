@@ -205,7 +205,7 @@ class Auth:
         with self.db.connect() as c:
             c.execute("BEGIN IMMEDIATE")
             # Prevent a concurrent administrator reset from being overwritten.
-            updated = c.execute("UPDATE users SET password=?,must_change=0 WHERE id=? AND password=? AND enabled=1",
+            updated = c.execute("UPDATE users SET password=?,must_change=0,totp_pending=NULL WHERE id=? AND password=? AND enabled=1",
                                 (new_hash, user["id"], user["password"]))
             if updated.rowcount != 1:
                 raise AuthError("credentials changed; sign in again")

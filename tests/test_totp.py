@@ -345,3 +345,40 @@ def test_temporary_password_mfa_order_and_owner_reset(app):
     ui = (Path(__file__).parents[1] / "backend/qsuite/web/center.js").read_text()
     assert "Reset 2FA" not in ui.split("pages.packages=", 1)[1].split("pages.users=", 1)[0]
     assert "if(!actor.must_change&&!actor.mfa)totpEnrollment(n);" in ui
+
+
+@pytest.mark.parametrize("replacement", ["change", "reset"])
+def test_password_replacement_rotates_pending_and_preserves_confirmed_totp(app, clock, replacement):
+    from starlette.requests import Request
+    from qsuite.accounts import PasswordReset
+
+    auth, db = app.state.auth, app.state.db
+    auth.create_user("enrolling", PASSWORD, "helper")
+    token, _ = auth.login("enrolling", PASSWORD, None, "LOCAL")
+    actor = auth.session(token)
+    owner_token, _ = auth.login("owner", PASSWORD, None, "OWNER")
+    owner = auth.session(owner_token)
+    reset = next(r.endpoint for r in app.routes if getattr(r, "path", None) == "/api/v1/users/{identifier}/password")
+    request = Request({"type": "http", "client": ("LOCAL", 1), "headers": []})
+
+    def replace(current, new, otp=None):
+        if replacement == "change":
+            auth.password_change(actor, current, new, otp, "LOCAL")
+        else:
+            reset(actor["user_id"], PasswordReset(password=new, must_change=False), request, owner)
+
+    first = pyotp.parse_uri(auth.enroll(actor))
+    replace(PASSWORD, PASSWORD + "new")
+    token, _ = auth.login("enrolling", PASSWORD + "new", None, "LOCAL")
+    actor = auth.session(token)
+    second = pyotp.parse_uri(auth.enroll(actor))
+    assert second.secret != first.secret
+    auth.confirm_enrollment(actor, second.at(clock[0]))
+    confirmed = db.rows("SELECT totp FROM users WHERE id=?", (actor["user_id"],))[0]["totp"]
+    clock[0] += 30
+    replace(PASSWORD + "new", PASSWORD + "newer", second.at(clock[0]))
+    user = db.rows("SELECT totp,totp_pending FROM users WHERE id=?", (actor["user_id"],))[0]
+    assert user["totp"] == confirmed and user["totp_pending"] is None
+    clock[0] += 30
+    token, _ = auth.login("enrolling", PASSWORD + "newer", second.at(clock[0]), "LOCAL")
+    assert auth.session(token)["mfa"]
