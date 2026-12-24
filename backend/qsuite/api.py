@@ -755,11 +755,11 @@ def create_app(settings: Settings, key: bytes, *, broker=helper_request, news_tr
                 for task in pending:
                     task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
-                loop.remove_reader(master)
         except (AuthError, OSError, ValueError, WebSocketDisconnect, asyncio.TimeoutError, OperationError):
             pass
         finally:
             if master is not None:
+                asyncio.get_running_loop().remove_reader(master)
                 os.close(master)
             if identifier:
                 try:

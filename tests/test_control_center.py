@@ -2,6 +2,7 @@ import asyncio
 import fcntl
 import json
 import os
+import sqlite3
 import struct
 import threading
 import time
@@ -11,6 +12,7 @@ from types import SimpleNamespace
 from fastapi.testclient import TestClient
 import pytest
 
+from qsuite.db import Database
 from qsuite.packages import inventory
 from .conftest import PASSWORD, login
 
@@ -543,14 +545,36 @@ def test_terminal_limits_end_a_session_whose_child_never_reads(pty_terminal, mon
             "qsuite.api.time", SimpleNamespace(time=time.time, monotonic=lambda: real_monotonic() + offset[0])
         )
         # Expire the idle limit only after the input write has had time to stall.
-        asyncio.get_running_loop().call_later(0.3, offset.__setitem__, 0, 3600)
+        asyncio.get_running_loop().call_later(0.3, offset.__setitem__, 0, 301)
         await pty_terminal.serve(send, *paste_messages(b"x\n" * 50_000))
 
     asyncio.run(scenario())
     assert sent[-1]["type"] == "websocket.close" and sent[-1]["code"] == 1000
-    assert offset == [3600]  # Ended by the limit, not by a failed write.
+    assert offset == [301]  # Ended by the idle limit, short of the lifetime, not by a failed write.
     assert 1 <= events.count("add_writer") < 10  # Waiting, not spinning.
     assert events[-3:] == ["remove_writer", "remove_reader", "close"]
+
+
+def test_terminal_failure_after_reader_registration_unregisters_before_close(pty_terminal, monkeypatch):
+    events = []
+    real_audit = Database.audit
+
+    def audit(self, actor, source, action, *args):
+        if action == "terminal.open":
+            raise sqlite3.OperationalError("database is locked")
+        return real_audit(self, actor, source, action, *args)
+
+    async def send(message):
+        pass
+
+    async def scenario():
+        watch_descriptor(monkeypatch, pty_terminal.master, events)
+        await pty_terminal.serve(send)
+
+    monkeypatch.setattr(Database, "audit", audit)
+    with pytest.raises(sqlite3.OperationalError):
+        asyncio.run(scenario())
+    assert events == ["remove_reader", "close"]
 
 
 def test_terminal_child_exit_with_input_pending_keeps_output(pty_terminal, monkeypatch):
