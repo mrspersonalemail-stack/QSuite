@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -9,13 +10,18 @@ from pathlib import Path
 import pwd
 import re
 import shutil
+import stat
 import subprocess
+import tempfile
 import time
 
 from cryptography.fernet import Fernet
 
 from .config import Settings, check_root_file, load
 from .db import Database
+
+
+MAX_PACKAGE_BYTES = 1024**3
 
 
 def command(argv):
@@ -221,8 +227,45 @@ def update(settings: Settings, package: Path, checksum: str):
         raise ValueError("supply a local Debian package")
     if not re.fullmatch(r"[a-f0-9]{64}", checksum):
         raise ValueError("invalid checksum")
-    if hashlib.sha256(package.read_bytes()).hexdigest() != checksum:
-        raise ValueError("package checksum mismatch")
+    staging_root = Path("/var/lib").resolve(strict=True)
+    check_root_file(staging_root)
+    with tempfile.TemporaryDirectory(prefix="qsuite-update-", dir=staging_root) as directory:
+        staged = Path(directory) / package.name
+        _stage_package(package, staged, checksum)
+        snapshot = _install_staged_package(settings, staged)
+    return {
+        "package": package.name,
+        "schema_snapshot": str(snapshot),
+        "verification": "run acceptance checks before declaring upgrade successful",
+    }
+
+
+def _stage_package(package: Path, staged: Path, checksum: str):
+    try:
+        fd = os.open(package, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+            raise ValueError("supply a local Debian package") from exc
+        raise
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("supply a local Debian package")
+        if info.st_size > MAX_PACKAGE_BYTES:
+            raise ValueError("package exceeds 1 GiB size limit")
+        copied = 0
+        with staged.open("xb") as target:
+            while chunk := source.read(1024**2):
+                copied += len(chunk)
+                if copied > MAX_PACKAGE_BYTES:
+                    raise ValueError("package exceeds 1 GiB size limit")
+                target.write(chunk)
+    with staged.open("rb") as target:
+        if hashlib.file_digest(target, "sha256").hexdigest() != checksum:
+            raise ValueError("package checksum mismatch")
+
+
+def _install_staged_package(settings: Settings, package: Path):
     metadata = subprocess.run(  # noqa: S603 -- a verified package path, never shell input
         ["/usr/bin/dpkg-deb", "-f", str(package), "Package"], capture_output=True, text=True, check=True
     )  # noqa: S603
@@ -242,8 +285,4 @@ def update(settings: Settings, package: Path, checksum: str):
         command(["/usr/bin/dpkg", "--install", str(package)])
     finally:
         maintenance.unlink(missing_ok=True)
-    return {
-        "package": package.name,
-        "schema_snapshot": str(snapshot),
-        "verification": "run acceptance checks before declaring upgrade successful",
-    }
+    return snapshot

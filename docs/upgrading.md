@@ -15,8 +15,9 @@ rollback have not been qualified; preserve independent recovery copies.
 sudo qsuite update ./qsuite_1.0.0_py314_amd64.deb --sha256 VERIFIED_SHA256
 ```
 
-The update command checks package identity/hash and snapshots the application DB and
-configuration under `/var/backups/qsuite`. It sets finite watchdog maintenance. This
+The update command copies the local package (up to 1 GiB) into a private staging
+directory under `/var/lib`, then verifies and installs that copy. It snapshots the
+application DB and configuration under `/var/backups/qsuite` and sets finite watchdog maintenance. This
 is not a complete backup of QSecurity, TLS material, other credentials or workloads.
 The package records active QSuite units before stopping them and resumes those units
 after a successful install. Abort hooks also resume saved units, including from the

@@ -604,3 +604,61 @@ def test_deeply_nested_baseline_is_reported_as_unreadable(tmp_path, monkeypatch,
     assert "old baseline unreadable" in capsys.readouterr().out
     report = json.loads((state / "package-integrity.json").read_text())
     assert report["baseline_status"] == "unreadable" and report["pending"] is True
+
+
+def test_update_installs_verified_copy_after_source_changes(tmp_path, monkeypatch, settings):
+    import hashlib
+    import subprocess
+
+    import pytest
+
+    from qsuite import installer
+
+    original = b"verified package fixture"
+    package = tmp_path / "download.deb"
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    paths = {
+        "/var/lib": staging,
+        "/var/backups/qsuite": tmp_path / "backups",
+        "/var/lib/qsuite-watchdog/maintenance.json": tmp_path / "watchdog/maintenance.json",
+    }
+    monkeypatch.setattr(installer, "Path", lambda path: paths.get(str(path), Path(path)))
+    monkeypatch.setattr(installer.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(installer, "check_root_file", lambda path: None)
+    monkeypatch.setattr(installer, "Database", lambda _: SimpleNamespace(snapshot=lambda _: None))
+    monkeypatch.setattr(installer.shutil, "copyfile", lambda source, target: target.write_text("fixture"))
+    inspected, installed, modes = [], [], []
+    fail_install = False
+
+    def run(argv, **kwargs):
+        if argv[0] == "/usr/bin/dpkg-deb":
+            path = Path(argv[2])
+            inspected.append(path)
+            modes.append(path.parent.stat().st_mode & 0o777)
+            moved = package.rename(tmp_path / "moved.deb")
+            moved.write_bytes(b"mutated original fixture")
+            package.write_bytes(b"replacement fixture")
+            return SimpleNamespace(stdout="qsuite\n")
+        assert argv[:2] == ["/usr/bin/dpkg", "--install"]
+        path = Path(argv[2])
+        assert path == inspected[-1]
+        installed.append(path.read_bytes())
+        if fail_install:
+            raise subprocess.CalledProcessError(1, argv)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(installer.subprocess, "run", run)
+    checksum = hashlib.sha256(original).hexdigest()
+    package.write_bytes(original)
+    assert installer.update(settings, package, checksum)["package"] == package.name
+    assert installed == [original]
+    assert modes == [0o700]
+    assert inspected[0].parent.parent == staging and not inspected[0].parent.exists()
+    fail_install = True
+    package.write_bytes(original)
+    with pytest.raises(subprocess.CalledProcessError):
+        installer.update(settings, package, checksum)
+    assert installed == [original, original]
+    assert not list(staging.iterdir())
+    assert not paths["/var/lib/qsuite-watchdog/maintenance.json"].exists()
