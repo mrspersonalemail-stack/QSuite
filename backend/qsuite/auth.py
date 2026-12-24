@@ -17,7 +17,7 @@ import pyotp
 
 from .config import Settings
 from .db import Database
-from .permissions import resolve
+from .permissions import ADMINISTRATIVE, resolve
 from .totp import authenticator, matching_counter, debug as debug_totp
 
 HASHER = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=2, type=Type.ID)
@@ -187,7 +187,7 @@ class Auth:
             result["mfa"] = bool(result.pop("totp"))
             result["permissions"] = sorted(resolve(self.db, result["role"]))
             policy = c.execute("SELECT value FROM configuration WHERE key='auth.privileged-mfa'").fetchone()
-            privileged = bool({"services.control", "security.configure", "users.manage", "terminal.open"} & set(result["permissions"]))
+            privileged = bool(ADMINISTRATIVE & set(result["permissions"]))
             result["mfa_required"] = bool(result["mfa_required"] or policy and policy[0] == "true" and privileged)
             return result
 

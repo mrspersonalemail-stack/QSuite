@@ -46,3 +46,21 @@ def test_reserved_role_grants_cannot_be_added_to_custom_role(client, permission)
 def test_permitted_clamps_forged_cached_actor_permissions():
     assert not permitted({"role": "admin", "permissions": ["security.view"]}, "security.read")
     assert permitted({"role": "owner", "permissions": ["security.view"]}, "security.read")
+
+
+def test_administrative_mfa_classification_and_enrollment(app):
+    from qsuite.permissions import ADMINISTRATIVE, NON_ADMINISTRATIVE, CATALOGUE
+
+    assert ADMINISTRATIVE.isdisjoint(NON_ADMINISTRATIVE)
+    assert ADMINISTRATIVE | NON_ADMINISTRATIVE == CATALOGUE
+    assert "maintenance.configure" in ADMINISTRATIVE
+    assert all(not p.endswith((".view", ".read")) for p in ADMINISTRATIVE)
+    auth, db = app.state.auth, app.state.db
+    with db.connect() as c:
+        c.execute("INSERT INTO roles VALUES('maintainer','Maintainer',?,0)", ('["maintenance.configure"]',))
+        c.execute("INSERT INTO configuration VALUES('auth.privileged-mfa','true',1)")
+    auth.create_user("maintainer", PASSWORD, "maintainer")
+    token, _ = auth.login("maintainer", PASSWORD, None, "LOCAL")
+    actor = auth.session(token)
+    assert actor["mfa_required"] and not actor["mfa"]
+    assert auth.enroll(actor).startswith("otpauth://")
