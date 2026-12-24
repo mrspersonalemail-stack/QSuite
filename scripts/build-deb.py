@@ -75,7 +75,22 @@ def build(wheelhouse: Path, destination: Path, architecture: str, minor: int, ve
         # dpkg removes the payload before postrm. Preservation cannot invoke a
         # Python file that no longer exists, including during purge.
         postrm = debian / "postrm"
-        postrm.write_text("#!/bin/sh\nset -eu\n# Preserve all configuration and state, including on purge.\nexit 0\n")
+        lifecycle = (root / "scripts/package.py").read_text()
+        tree = ast.parse(lifecycle)
+        resume = next(ast.get_source_segment(lifecycle, node) for node in tree.body
+                      if isinstance(node, ast.FunctionDef) and node.name == "resume_units")
+        units = next(ast.literal_eval(node.value) for node in tree.body
+                     if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "UNITS" for t in node.targets))
+        postrm.write_text(
+            "#!/bin/sh\ncase \"$1\" in\nabort-upgrade|abort-install)\n/usr/bin/python3 - <<'PYTHON'\n"
+            "import json, subprocess, sys\nfrom pathlib import Path\n"
+            f"UNITS = {units!r}\nSTATE = Path('/var/lib/qsuite-watchdog')\n{resume}\n"
+            "try:\n    resume_units()\nexcept Exception:\n"
+            "    print('QSuite: abort recovery incomplete; inspect package resume state', file=sys.stderr)\n"
+            "PYTHON\n;;\nremove|purge)\n"
+            "rm -f /var/lib/qsuite-watchdog/package-services.json /var/lib/qsuite-watchdog/package-enabled.json /var/lib/qsuite-watchdog/maintenance.json\n"
+            ";;\nesac\nexit 0\n"
+        )
         postrm.chmod(0o755)
         shutil.copyfile(root / "scripts/package.py", files / "package.py")
         bin_dir = staging / "usr/bin"

@@ -19,7 +19,11 @@ The update command checks package identity/hash and snapshots the application DB
 configuration under `/var/backups/qsuite`. It sets finite watchdog maintenance. This
 is not a complete backup of QSecurity, TLS material, other credentials or workloads.
 The package records active QSuite units before stopping them and resumes those units
-after a successful install. A new install stays stopped for onboarding. No Crafty
+after a successful install. Abort hooks also resume saved units, including from the
+new postrm when unpack fails against 1.1.0. Aborted removal restores saved
+enablement as well as running state. Existing recovery files survive removal
+after a failed upgrade. A failed unit does not block the others;
+recovery files and maintenance remain until all saved units recover. A new install stays stopped for onboarding. No Crafty
 or game unit is restarted by the package itself.
 
 Application migrations are transactional and reject schemas newer than supported.

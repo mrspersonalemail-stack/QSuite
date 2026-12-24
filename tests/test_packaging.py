@@ -121,8 +121,9 @@ def test_upgrade_resumes_and_verifies_each_saved_unit(tmp_path, monkeypatch):
     monkeypatch.setattr(package.subprocess, "run", lambda argv, **kw: calls.append(argv))
     package.resume_units(tmp_path)
     assert calls == [
-        ["/usr/bin/systemctl", "start", "qsuite-helper.service", "qsuite-agent.service"],
+        ["/usr/bin/systemctl", "start", "qsuite-helper.service"],
         ["/usr/bin/systemctl", "is-active", "--quiet", "qsuite-helper.service"],
+        ["/usr/bin/systemctl", "start", "qsuite-agent.service"],
         ["/usr/bin/systemctl", "is-active", "--quiet", "qsuite-agent.service"],
     ]
     assert not state.exists()
@@ -141,7 +142,7 @@ def test_failed_resume_preserves_recovery_state(tmp_path, monkeypatch):
         raise subprocess.CalledProcessError(1, argv)
 
     monkeypatch.setattr(package.subprocess, "run", fail)
-    with pytest.raises(subprocess.CalledProcessError):
+    with pytest.raises(ValueError, match="recovery incomplete"):
         package.resume_units(tmp_path)
     assert state.exists()
     state.write_text(json.dumps(["ssh.service"]))
@@ -263,3 +264,84 @@ def test_new_runtime_clears_inherited_acl_before_becoming_readable(tmp_path, mon
         assert os.getxattr(path, "system.posix_acl_default") == acl
     finally:
         os.umask(before)
+
+
+def test_abort_paths_restore_saved_services_without_payload(tmp_path, monkeypatch):
+    import json
+    import subprocess
+    import pytest
+    from qsuite import __version__
+
+    builder = module("abort_builder", "build-deb.py")
+    package = module("abort_package", "package.py")
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    (wheels / f"qsuite-{__version__}-py3-none-any.whl").write_bytes(b"fixture")
+    script = tmp_path / "postrm"
+    real_run = subprocess.run
+
+    def build(argv, **kwargs):
+        script.write_text((Path(argv[-2]) / "DEBIAN/postrm").read_text()
+                          .replace("/var/lib/qsuite-watchdog", str(tmp_path))
+                          .replace("/usr/bin/systemctl", str(tmp_path / "systemctl")))
+        Path(argv[-1]).write_bytes(b"fixture")
+
+    monkeypatch.setattr(builder.subprocess, "run", build)
+    builder.build(wheels, tmp_path / "out", "amd64", 14, __version__)
+    stub = tmp_path / "systemctl"
+    log = tmp_path / "calls"
+    stub.write_text(f'#!/bin/sh\necho "$*" >> {log}\n[ "$2" != qsuite-agent.service ]\n')
+    stub.chmod(0o755)
+    resume = tmp_path / "package-services.json"
+    enabled = tmp_path / "package-enabled.json"
+    maintenance = tmp_path / "maintenance.json"
+    units = ["qsuite-agent.service", "qsuite-helper.service"]
+    for action in ("abort-upgrade", "abort-install"):
+        resume.write_text(json.dumps(units))
+        maintenance.write_text('{}')
+        result = real_run(["sh", str(script), action], capture_output=True, text=True)
+        assert result.returncode == 0
+        assert "failed to start qsuite-agent.service" in result.stderr
+        assert "start qsuite-helper.service" in log.read_text()
+        assert resume.exists() and maintenance.exists()
+        stub.write_text(f'#!/bin/sh\necho "$*" >> {log}\nexit 0\n')
+        enabled.write_text(json.dumps([units[1]]))
+        assert real_run(["sh", str(script), action], check=False).returncode == 0
+        assert "enable qsuite-helper.service" in log.read_text()
+        assert not resume.exists() and not enabled.exists() and not maintenance.exists()
+        assert real_run(["sh", str(script), action], check=False).returncode == 0
+        stub.write_text(f'#!/bin/sh\necho "$*" >> {log}\n[ "$2" != qsuite-agent.service ]\n')
+    resume.write_text('["ssh.service"]')
+    before = log.read_text()
+    assert real_run(["sh", str(script), "abort-upgrade"], check=False).returncode == 0
+    assert log.read_text() == before and resume.exists()
+    calls = []
+    monkeypatch.setattr(package, "STATE", tmp_path)
+    monkeypatch.setattr(package.subprocess, "run", lambda argv, **kw: calls.append(argv))
+    for action in ("abort-upgrade", "abort-remove", "abort-deconfigure"):
+        resume.write_text(json.dumps(units))
+        enabled.write_text(json.dumps([units[1]]))
+        monkeypatch.setattr(package.sys, "argv", ["package.py", "install", action])
+        package.main()
+        assert not resume.exists() and not enabled.exists()
+    assert calls.count(["/usr/bin/systemctl", "enable", units[1]]) == 3
+    resume.write_text('["ssh.service"]')
+    with pytest.raises(ValueError, match="invalid service resume state"):
+        package.resume_units(tmp_path)
+    resume.unlink()
+    monkeypatch.setattr(package, "Path", lambda path: tmp_path if path == "/run/systemd/system" else Path(path))
+    monkeypatch.setattr(package.subprocess, "run", lambda argv, **kw: SimpleNamespace(
+        returncode=0 if argv[-1] == units[1] else 3))
+    resume.write_text(json.dumps([units[0]]))
+    enabled.write_text(json.dumps([units[0]]))
+    monkeypatch.setattr(package.sys, "argv", ["package.py", "stop", "remove"])
+    package.main()
+    assert json.loads(resume.read_text()) == [units[0]]
+    assert json.loads(enabled.read_text()) == [units[0]]
+    calls.clear()
+    monkeypatch.setattr(package.subprocess, "run", lambda argv, **kw: calls.append(argv))
+    monkeypatch.setattr(package.sys, "argv", ["package.py", "install", "abort-remove"])
+    package.main()
+    assert ["/usr/bin/systemctl", "enable", units[0]] in calls
+    assert ["/usr/bin/systemctl", "start", units[0]] in calls
+    assert not resume.exists() and not enabled.exists()

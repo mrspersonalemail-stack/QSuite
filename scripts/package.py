@@ -78,20 +78,40 @@ def active_units():
 
 def resume_units(state=STATE):
     resume = state / "package-services.json"
-    if not resume.exists():
+    enabled = state / "package-enabled.json"
+    if not resume.exists() and not enabled.exists():
         return
-    units = json.loads(resume.read_text())
-    if not isinstance(units, list) or any(not isinstance(unit, str) or unit not in UNITS for unit in units):
-        raise ValueError("invalid service resume state")
-    if units:
-        subprocess.run(["/usr/bin/systemctl", "start", *units], check=True)  # noqa: S603
+    saved = {}
+    for path in (resume, enabled):
+        units = json.loads(path.read_text()) if path.exists() else []
+        if not isinstance(units, list) or any(not isinstance(unit, str) or unit not in UNITS for unit in units):
+            raise ValueError("invalid service resume state")
+        saved[path] = units
+    failed = False
+    for operation, units in (("enable", saved[enabled]), ("start", saved[resume])):
         for unit in units:
-            subprocess.run(["/usr/bin/systemctl", "is-active", "--quiet", unit], check=True)  # noqa: S603
-    resume.unlink()
+            try:
+                subprocess.run(["/usr/bin/systemctl", operation, unit], check=True, timeout=60)  # noqa: S603
+                if operation == "start":
+                    subprocess.run(["/usr/bin/systemctl", "is-active", "--quiet", unit], check=True, timeout=60)  # noqa: S603
+            except (OSError, subprocess.SubprocessError):
+                print(f"QSuite: failed to {operation} {unit}; recovery state retained", file=sys.stderr)
+                failed = True
+    if failed:
+        raise ValueError("service recovery incomplete")
+    resume.unlink(missing_ok=True)
+    enabled.unlink(missing_ok=True)
+    (state / "maintenance.json").unlink(missing_ok=True)
 
 
 def main():
     action = sys.argv[1]
+    if action == "install" and len(sys.argv) > 2 and sys.argv[2] in {"abort-upgrade", "abort-remove", "abort-deconfigure"}:
+        try:
+            resume_units(STATE)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            print("QSuite: abort recovery incomplete; inspect package resume state", file=sys.stderr)
+        return
     if action == "preserve":
         # Explicitly preserve accounts, configuration, databases, quarantine and backups, even on purge.
         return
@@ -110,7 +130,15 @@ def main():
                 )
                 marker.chmod(0o600)
             else:
-                resume.unlink(missing_ok=True)
+                if not resume.exists():
+                    resume.write_text(json.dumps(active_units()))
+                    resume.chmod(0o600)
+                enabled = STATE / "package-enabled.json"
+                if not enabled.exists():
+                    enabled.write_text(json.dumps([unit for unit in UNITS if subprocess.run(  # noqa: S603 -- fixed unit allowlist
+                        ["/usr/bin/systemctl", "is-enabled", "--quiet", unit], check=False
+                    ).returncode == 0]))
+                    enabled.chmod(0o600)
             argv = ["/usr/bin/systemctl", operation]
             if operation == "disable":
                 argv.append("--now")
