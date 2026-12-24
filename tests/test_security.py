@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 import time
 
 import pytest
@@ -233,6 +235,39 @@ def test_missing_scanner_is_degraded(settings, monkeypatch):
     monkeypatch.setattr("shutil.which", lambda name: None)
     assert scan(settings, "quick")["status"] == "unavailable"
     assert store.events()["events"][0]["protocol"] == "BLINDSPOT"
+
+
+def test_scan_counts_raw_detections_and_reports_incomplete_coverage(settings, monkeypatch):
+    settings = settings.model_copy(
+        update={"security": settings.security.model_copy(update={"scan_roots": ["/fixture"]})}
+    )
+    store = SecurityStore(settings)
+    store.initialize()
+    popen = subprocess.Popen
+    monkeypatch.setattr("os.getloadavg", lambda: (0, 0, 0))
+
+    cases = (
+        ("clamdscan", "print('warning' * 6000); print('/fixture: Test.A FOUND')", 1, "detections", 1),
+        ("clamscan", "print('/etc/passwd: Test.B FOUND', end='')", 1, "detections", 1),
+        ("clamscan", "print('/' * 9000 + ': Test.C FOUND'); print('warning' * 150000)", 0, "failed", 1),
+        ("clamscan", "print('no result line')", 1, "failed", 0),
+        ("clamdscan", "print('scanner error')", 2, "failed", 0),
+    )
+    for scanner, script, exit_code, status, count in cases:
+        monkeypatch.setattr("shutil.which", lambda name, scanner=scanner: f"/fixture/{name}" if name == scanner else None)
+
+        def child(argv, scanner=scanner, script=script, exit_code=exit_code, **kwargs):
+            assert argv[6] == f"/fixture/{scanner}"
+            return popen([sys.executable, "-c", f"{script}; raise SystemExit({exit_code})"], **kwargs)
+
+        monkeypatch.setattr(subprocess, "Popen", child)
+        before = {row["id"] for row in store.events()["events"]}
+        result = scan(settings, "quick")
+        assert (result["status"], result["detections"]) == (status, count)
+        events = [row for row in store.events()["events"] if row["id"] not in before]
+        assert {row["protocol"] for row in events} == (
+            ({"PLAGUE"} if count else set()) | ({"BLINDSPOT"} if status == "failed" else set())
+        )
 
 
 def test_security_delivery_streams_without_proxy_inheritance(settings, monkeypatch):

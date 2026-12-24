@@ -491,7 +491,7 @@ def scan(settings: Settings, kind: str):
         identifier, now = uuid.uuid4().hex, int(time.time())
         with store.connect() as c:
             c.execute("INSERT INTO scans(id,ts,kind,status) VALUES(?,?,?,'running')", (identifier, now, kind))
-        from .helper import run
+        from .helper import OperationError, run
 
         argv = [
             "/usr/bin/nice",
@@ -507,29 +507,51 @@ def scan(settings: Settings, kind: str):
         if Path(scanner).name == "clamscan":
             argv += ["--recursive", "--max-filesize=100M", "--max-scansize=400M", "--max-recursion=32"]
         argv += roots
+
+        pending, detections, signature = b"", 0, None
+
+        def collect(chunk):
+            nonlocal pending, detections, signature
+            lines = (pending + chunk).split(b"\n")
+            pending = lines.pop()[-256:]
+            for line in lines:
+                line = line.removesuffix(b"\r")
+                if line.endswith(b" FOUND"):
+                    detections += 1
+                    if signature is None:
+                        match = re.search(rb": ([A-Za-z0-9._-]{1,128}) FOUND$", line)
+                        if match:
+                            signature = match[1].decode("ascii")
+
         try:
-            result = run(argv, 1800 if kind == "quick" else 7200)
-            detections = sum(1 for line in result["output"].splitlines() if line.endswith(" FOUND"))
-            status = (
-                "detections"
-                if result["exit_code"] == 1
-                else "clean"
-                if result["exit_code"] == 0
-                else "failed"
-            )
-            # Detection output is not sufficient to safely move a racing live file. Preserve file and record evidence.
-            # Quarantine requires a separately implemented, tested openat/O_NOFOLLOW workflow.
-            if detections:
-                store.record(
-                    "PLAGUE",
-                    "ClamAV detected malware; source preserved pending protected quarantine review",
-                    evidence={"scanner": Path(scanner).name, "detection": str(detections)},
-                )
-            elif status == "failed":
-                store.record("BLINDSPOT", "Malware scan failed; coverage incomplete")
+            result = run(argv, 1800 if kind == "quick" else 7200, on_output=collect)
+            if pending:
+                collect(b"\n")
+            exit_code = result["exit_code"]
+            if exit_code not in {0, 1}:
+                status = "failed"
+            elif detections:
+                status = "detections"
+            else:
+                status = "failed" if exit_code == 1 else "clean"
             summary = "Detection requires quarantine review" if detections else status
-        except Exception:
-            status, detections, summary = "failed", 0, "Scan interrupted or unavailable"
+            if exit_code == 1 and not detections:
+                summary = "Scanner reported detections without a complete result"
+        except (OSError, OperationError, subprocess.SubprocessError):
+            status, summary = "failed", "Scan interrupted or unavailable"
+        # Detection output is not sufficient to safely move a racing live file. Preserve file and record evidence.
+        # Quarantine requires a separately implemented, tested openat/O_NOFOLLOW workflow.
+        if detections:
+            evidence = {"scanner": Path(scanner).name, "detection": str(detections)}
+            if signature:
+                evidence["condition"] = f"Signature: {signature}"
+            store.record(
+                "PLAGUE",
+                "ClamAV detected malware; source preserved pending protected quarantine review",
+                evidence=evidence,
+            )
+        if status == "failed":
+            store.record("BLINDSPOT", "Malware scan failed; coverage incomplete")
         with store.connect() as c:
             c.execute(
                 "UPDATE scans SET status=?,detections=?,summary=? WHERE id=?",

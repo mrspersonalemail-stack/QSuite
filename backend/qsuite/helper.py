@@ -54,7 +54,7 @@ def decode_request(raw: bytes):
     return value["operation"], value.get("target", "")
 
 
-def run(argv: list[str], timeout=10):
+def run(argv: list[str], timeout=10, *, on_output=None):
     """Drain bounded pipe output; no preexec_fn/fork callbacks in the threaded root broker."""
     child = subprocess.Popen(  # noqa: S603 -- argv comes only from closed operation dispatch
         argv,
@@ -76,6 +76,8 @@ def run(argv: list[str], timeout=10):
                     if not chunk:
                         poll.unregister(selected.fileobj)
                         continue
+                    if on_output is not None:
+                        on_output(chunk)
                     total += len(chunk)
                     if total > 1048576:
                         raise OperationError("operation output limit reached")
