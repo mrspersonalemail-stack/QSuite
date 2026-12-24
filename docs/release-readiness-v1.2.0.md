@@ -4,9 +4,9 @@ A gate counts only when its result is recorded here.
 
 | Gate | Covers | Result |
 | --- | --- | --- |
-| Local tests | pytest, ruff, `scripts/check-release.py` | PENDING |
-| Upgrade test | 1.1.0 to 1.2.0 on Ubuntu 24.04 and 26.04 (`scripts/run-upgrade-tests.sh`) | PENDING |
-| Live SSH/firewall test | VPN protection activation keeps SSH access, in throwaway Ubuntu containers (not on a real host) | PENDING |
+| Local tests | pytest, ruff, `scripts/check-release.py` | PASS at `637eb65`, 2026-12-24: 409 tests on Python 3.13 and 3.14; ruff and release check clean |
+| Upgrade test | 1.1.0 to 1.2.0 on Ubuntu 24.04 and 26.04 (`scripts/run-upgrade-tests.sh`) | PASS at `637eb65`, 2026-12-24: 8 of 8 cases on both |
+| Live SSH/firewall test | VPN protection activation keeps SSH access, in throwaway Ubuntu containers (not on a real host) | PASS at `637eb65`, 2026-12-24: 12 of 12 cases on Ubuntu 24.04 and 26.04 |
 | CI | All jobs in `.github/workflows/checks.yml` | PENDING |
 | Publishing | Tag, release assets and `SHA256SUMS` | PENDING |
 
