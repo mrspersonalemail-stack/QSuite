@@ -164,12 +164,20 @@ class NewsStore:
                 ).fetchone()
                 if other and webhook_url(self.cipher.decrypt(other[0].encode()).decode()) == secret:
                     raise ValueError("Member and Admin News require separate webhooks")
+                first = not c.execute(
+                    "SELECT 1 FROM configuration WHERE key=?", ("news.secret." + channel,)
+                ).fetchone()
                 encrypted = self.cipher.encrypt(secret.encode()).decode()
                 c.execute(
                     "INSERT INTO configuration VALUES(?,?,1) ON CONFLICT(key) DO UPDATE SET value=excluded.value,revision=revision+1",
                     ("news.secret." + channel, encrypted),
                 )
                 c.execute("DELETE FROM configuration WHERE key=?", ("news.hold." + channel,))
+                # Do not flood a new webhook with a stale backlog.
+                c.execute(
+                    "UPDATE news_delivery SET state='skipped',error='Older than 24 hours when the webhook was saved' WHERE channel=? AND (state='unconfigured' OR ? AND state IN ('queued','retry')) AND event_id IN (SELECT id FROM news_events WHERE ts<?)",
+                    (channel, first, int(time.time()) - 86400),
+                )
                 c.execute(
                     "UPDATE news_delivery SET state='queued',next_attempt=? WHERE channel=? AND state='unconfigured'",
                     (int(time.time()), channel),

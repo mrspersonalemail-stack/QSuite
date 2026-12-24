@@ -368,3 +368,30 @@ def test_account_setup_blocks_preexisting_terminal_ticket(settings):
         with pytest.raises(WebSocketDisconnect):
             with c.websocket_connect("/api/v1/terminal", headers={"Origin": "http://testserver"}):
                 pass
+
+
+def test_saving_webhook_skips_stale_backlog_but_allows_manual_retry(client, app):
+    h = login(client)
+    news = app.state.news
+    old = news.emit("security.event", "Old", "Backlog", level=3)
+    recent = news.emit("security.event", "Recent", "Backlog", level=3)
+    with news.db.connect() as c:
+        c.execute("UPDATE news_delivery SET state='unconfigured'")
+        c.execute("UPDATE news_events SET ts=ts-90000 WHERE id=?", (old,))
+        c.execute("UPDATE news_events SET ts=ts-80000 WHERE id=?", (recent,))
+    secret = "https://discord.com/api/webhooks/123456789012345678/" + "test-secret-" * 5
+
+    def states():
+        return dict(tuple(r.values()) for r in news.db.rows("SELECT event_id,state FROM news_delivery"))
+
+    for _ in range(2):  # First save, then replacement.
+        response = client.put("/api/v1/news/admin/configuration", json={"webhook": secret}, headers=h)
+        assert response.status_code == 200
+        assert states() == {old: "skipped", recent: "queued"}
+        assert response.json()["health"] == "healthy"
+        with news.db.connect() as c:
+            c.execute("UPDATE news_delivery SET state='unconfigured' WHERE event_id=?", (recent,))
+    skipped = client.get("/api/v1/news/admin?delivery=skipped").json()["events"]
+    assert [event["id"] for event in skipped] == [old]
+    assert client.post(f"/api/v1/news/admin/{old}/retry", json={}, headers=h).status_code == 200
+    assert states()[old] == "queued"

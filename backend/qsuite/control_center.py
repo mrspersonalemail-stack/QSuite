@@ -373,7 +373,7 @@ def routes(app, db, news, session, permission, source, read, queue):
             raise HTTPException(403, "Owner required")
         with db.connect() as c:
             changed = c.execute(
-                "UPDATE news_delivery SET state='queued',attempts=0,next_attempt=?,error=NULL WHERE channel=? AND event_id=? AND state IN ('failed','unconfigured')",
+                "UPDATE news_delivery SET state='queued',attempts=0,next_attempt=?,error=NULL WHERE channel=? AND event_id=? AND state IN ('failed','unconfigured','skipped')",
                 (int(time.time()), channel, identifier),
             )
         if not changed.rowcount:

@@ -288,3 +288,25 @@ def test_retry_after_values(news, value, expected):
     now = int(time.time()) + 1
     news.deliver(transport=httpx.MockTransport(lambda r: httpx.Response(429, headers=headers)), now=now)
     assert news.db.rows("SELECT next_attempt FROM news_delivery")[0]["next_attempt"] == now + expected
+
+
+def test_first_webhook_skips_stale_unprocessed_rows_but_replacement_keeps_them(news):
+    secret = "https://discord.com/api/webhooks/123456789012345678/" + "fixture-secret-" * 5
+    news.emit("security.event", "Stale", "Never processed", level=3)
+    with news.db.connect() as c:
+        c.execute("UPDATE news_events SET ts=ts-90000")
+    news.configure("admin", secret=secret)
+    seen = []
+
+    def delivered(request):
+        seen.append(request)
+        return httpx.Response(200)
+
+    news.deliver(transport=httpx.MockTransport(delivered))
+    assert not seen
+    assert news.db.rows("SELECT state FROM news_delivery")[0]["state"] == "skipped"
+    for state in ("queued", "retry"):
+        with news.db.connect() as c:
+            c.execute("UPDATE news_delivery SET state=?", (state,))
+        news.configure("admin", secret=secret)
+        assert news.db.rows("SELECT state FROM news_delivery")[0]["state"] == state

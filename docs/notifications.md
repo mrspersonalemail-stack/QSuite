@@ -30,7 +30,11 @@ rate-limit delays of up to one hour. A rate limit (HTTP 429) costs no attempt an
 that channel (both, if Discord marks the limit global) until the retry time. Higher
 levels are sent first; each hour of waiting counts as one level. Delivery is at-least-once: a crash after Discord accepts
 a message can cause a duplicate. Health exposes queued/retry/failed/unconfigured
-states without credentials. Configure first, then use the Owner's test/retry tools.
+states without credentials. Saving or replacing a webhook queues the
+`unconfigured` deliveries of events from the last 24 hours; older ones become
+`skipped` (on first setup this includes older `queued` and `retry` ones), which
+does not degrade health and which the Owner can still retry by
+hand. Configure first, then use the Owner's test/retry tools.
 Network tests should use fake transports, never a production webhook.
 
 CERBERUS receives a protected encrypted private policy snapshot; generation checks
