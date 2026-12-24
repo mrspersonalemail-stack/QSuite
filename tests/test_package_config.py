@@ -286,3 +286,74 @@ def test_install_loads_config_under_lock(config_path, tmp_path, monkeypatch):
     monkeypatch.setattr(installer, "command", lambda argv: pytest.fail(f"unexpected command: {argv}"))
     with pytest.raises(ConfigLoaded):
         installer.install(str(tmp_path))
+
+
+@pytest.mark.parametrize("failure", ["command", "rollback", "lock", "network-guard"])
+def test_apply_timeout_restores_configuration(config_path, tmp_path, monkeypatch, failure):
+    import fcntl
+    import subprocess
+    from concurrent.futures import ThreadPoolExecutor, wait
+
+    data = load(config_path).model_dump()
+    data["integration"]["package_timers"] = {"qperf": "fixture.timer"}
+    config_path.write_text(package_config.toml(data))
+    original = config_path.read_bytes()
+    dropin = tmp_path / "fixture.timer.d" / "qsuite.conf"
+    dropin.parent.mkdir()
+    dropin.write_text("[Timer]\nOnUnitActiveSec=300s\n")
+    values = package_config.current(load(config_path), "qperf") | {"sample_seconds": 600}
+    request = {"package": "qperf", "values": values}
+    if failure == "network-guard":
+        values = package_config.current(load(config_path), "qsecurity") | {"vpn_protection_enabled": True}
+        request = {"package": "qsecurity", "values": values}
+    preview = package_config.operation(config_path, request, timer_root=tmp_path)
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs.get("timeout")))
+        if "is-active" in argv or (failure == "network-guard" and len(calls) == 1):
+            if failure == "network-guard":
+                assert config_path.read_bytes() != original
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout") or 60)
+        if failure == "network-guard":
+            assert config_path.read_bytes() == original
+        if failure == "rollback" and len(calls) == 4:
+            raise subprocess.CalledProcessError(1, argv)
+
+    def apply():
+        return package_config.operation(
+            config_path, request | {"expected": preview["expected"]}, True, timer_root=tmp_path
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
+    if failure == "lock":
+        monkeypatch.setattr(package_config, "CONFIG_LOCK_TIMEOUT", 0.05, raising=False)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            lockpath = config_path.parent / ".package-config.lock"
+            with lockpath.open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                future = pool.submit(apply)
+                # Record completion while the other descriptor still owns the lock.
+                done, _ = wait([future], timeout=1)
+            assert done, "apply did not finish within the lock wait deadline"
+            with pytest.raises(TimeoutError, match="timed out waiting for.*configuration lock"):
+                future.result()
+        assert calls == []
+    elif failure == "network-guard":
+        with pytest.raises(TimeoutError, match="systemctl start timed out"):
+            apply()
+        assert [argv for argv, _ in calls] == [
+            ["/usr/bin/systemctl", "start", "qsuite-network-guard.service"],
+            ["/usr/bin/systemctl", "restart", "qsuite-network-guard.service"],
+        ]
+    else:
+        message = "timed out.*rollback failed" if failure == "rollback" else "systemctl is-active timed out"
+        with pytest.raises(OSError, match=message):
+            apply()
+        expected = ["daemon-reload", "restart", "is-active", "daemon-reload"]
+        if failure == "command":
+            expected.append("restart")
+        assert [argv[1] for argv, _ in calls] == expected
+        assert all(timeout > 0 for _, timeout in calls)
+    assert config_path.read_bytes() == original
+    assert dropin.read_text() == "[Timer]\nOnUnitActiveSec=300s\n"

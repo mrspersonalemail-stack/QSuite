@@ -15,6 +15,17 @@ from .config import Settings, check_root_file, load
 from .packages import CONFIG_MODELS
 
 
+CONFIG_LOCK_TIMEOUT = 10
+
+
+class ConfigurationLockTimeout(TimeoutError):
+    pass
+
+
+class ConfigurationRollbackError(OSError):
+    pass
+
+
 @contextmanager
 def config_lock(path: Path):
     parent = path.parent.resolve(strict=True)
@@ -24,10 +35,29 @@ def config_lock(path: Path):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
             raise ValueError("configuration lock must be a root-owned regular file and not group/world writable")
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        deadline = time.monotonic() + CONFIG_LOCK_TIMEOUT
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as exc:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ConfigurationLockTimeout("timed out waiting for QSuite configuration lock") from exc
+                time.sleep(min(0.05, remaining))
         yield parent / path.name
     finally:
         os.close(fd)
+
+
+@contextmanager
+def report_rollback_failure(original_error):
+    try:
+        yield
+    except Exception as exc:
+        raise ConfigurationRollbackError(
+            f"configuration change failed ({original_error}); rollback failed ({exc})"
+        ) from exc
 
 
 def toml(values):
@@ -241,26 +271,27 @@ def _operation(path, request, apply, runner, timer_root):
             raise ValueError("persisted configuration failed verification")
         if package == "qsecurity" and any(k in result["changes"] for k in ("vpn_protection_enabled", "vpn_allow_cidrs")):
             runner(["/usr/bin/systemctl", "start", "qsuite-network-guard.service"])
-    except BaseException:
-        atomic(path, config_before)
-        if perf_path:
-            if perf_before is not None:
-                atomic(perf_path, perf_before, 0o600)
-            else:
-                perf_path.unlink(missing_ok=True)
-        if state_before is not None:
-            atomic(state_path, state_before)
-        elif state_path.exists():
-            state_path.unlink()
-        if dropin:
-            if dropin_before is not None:
-                atomic(dropin, dropin_before)
-            else:
-                dropin.unlink(missing_ok=True)
-            runner(["/usr/bin/systemctl", "daemon-reload"])
-            runner(["/usr/bin/systemctl", "restart", timer])
-        if package == "qsecurity" and any(k in result["changes"] for k in ("vpn_protection_enabled", "vpn_allow_cidrs")):
-            runner(["/usr/bin/systemctl", "start", "qsuite-network-guard.service"])
+    except BaseException as exc:
+        with report_rollback_failure(exc):
+            atomic(path, config_before)
+            if perf_path:
+                if perf_before is not None:
+                    atomic(perf_path, perf_before, 0o600)
+                else:
+                    perf_path.unlink(missing_ok=True)
+            if state_before is not None:
+                atomic(state_path, state_before)
+            elif state_path.exists():
+                state_path.unlink()
+            if dropin:
+                if dropin_before is not None:
+                    atomic(dropin, dropin_before)
+                else:
+                    dropin.unlink(missing_ok=True)
+                runner(["/usr/bin/systemctl", "daemon-reload"])
+                runner(["/usr/bin/systemctl", "restart", timer])
+            if package == "qsecurity" and any(k in result["changes"] for k in ("vpn_protection_enabled", "vpn_allow_cidrs")):
+                runner(["/usr/bin/systemctl", "restart", "qsuite-network-guard.service"])
         raise
     return result | {
         "applied": True,

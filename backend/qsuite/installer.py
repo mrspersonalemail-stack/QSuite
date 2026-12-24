@@ -20,14 +20,33 @@ from cryptography.fernet import Fernet
 
 from .config import Settings, check_root_file, load
 from .db import Database
-from .package_config import config_lock
+from .package_config import config_lock, report_rollback_failure
 
 
 MAX_PACKAGE_BYTES = 1024**3
 
 
-def command(argv):
-    subprocess.run(argv, check=True, stdin=subprocess.DEVNULL)  # noqa: S603
+def command(argv, *, capture_output=False):
+    executable, action = argv[:2]
+    # Interrupting dpkg during installation can leave the package database inconsistent.
+    if (executable, action) == ("/usr/bin/dpkg", "--install"):
+        timeout = None
+    elif executable == "/usr/bin/systemctl":
+        # Allow service jobs to finish, including the network guard's 180-second start.
+        timeout = {"start": 240, "restart": 120}.get(action, 60)
+    else:
+        timeout = 60
+    try:
+        return subprocess.run(  # noqa: S603 -- fixed commands, validated arguments, no shell
+            argv,
+            check=True,
+            stdin=subprocess.DEVNULL,
+            capture_output=capture_output,
+            text=capture_output,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError(f"{Path(executable).name} {action} timed out after {exc.timeout:g} seconds") from exc
 
 
 def install(units: str, dry_run=False, component="qsuite"):
@@ -181,9 +200,10 @@ def _change_access(path: Path, mode: str, dry_run: bool, *, bind, origin, cert, 
     try:
         command(["/usr/bin/systemctl", "restart", "qsuite-agent.service"])
         command(["/usr/bin/systemctl", "is-active", "--quiet", "qsuite-agent.service"])
-    except BaseException:
-        shutil.copyfile(backup, path)
-        command(["/usr/bin/systemctl", "restart", "qsuite-agent.service"])
+    except BaseException as exc:
+        with report_rollback_failure(exc):
+            shutil.copyfile(backup, path)
+            command(["/usr/bin/systemctl", "restart", "qsuite-agent.service"])
         raise
     return {"access": mode, "rollback": str(backup), "firewall_changes": False}
 
@@ -214,7 +234,10 @@ def _change_trust(path: Path, required: bool):
         from urllib.parse import urlsplit
         from .tls import validate
 
-        validate(settings.tls_cert, settings.tls_key, urlsplit(settings.origin).hostname, True)
+        try:
+            validate(settings.tls_cert, settings.tls_key, urlsplit(settings.origin).hostname, True)
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(f"TLS certificate verification timed out after {exc.timeout:g} seconds") from exc
     before = path.read_text()
     line = f"require_trusted_tls = {'true' if required else 'false'}"
     if re.search(r"^require_trusted_tls\s*=", before, flags=re.M):
@@ -278,9 +301,7 @@ def _stage_package(package: Path, staged: Path, checksum: str):
 
 
 def _install_staged_package(settings: Settings, package: Path):
-    metadata = subprocess.run(  # noqa: S603 -- a verified package path, never shell input
-        ["/usr/bin/dpkg-deb", "-f", str(package), "Package"], capture_output=True, text=True, check=True
-    )  # noqa: S603
+    metadata = command(["/usr/bin/dpkg-deb", "-f", str(package), "Package"], capture_output=True)
     if metadata.stdout.strip() != "qsuite":
         raise ValueError("not a QSuite package")
     backup_dir = Path("/var/backups/qsuite")

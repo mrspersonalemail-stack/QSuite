@@ -633,6 +633,7 @@ def test_update_installs_verified_copy_after_source_changes(tmp_path, monkeypatc
 
     def run(argv, **kwargs):
         if argv[0] == "/usr/bin/dpkg-deb":
+            assert kwargs["timeout"] > 0
             path = Path(argv[2])
             inspected.append(path)
             modes.append(path.parent.stat().st_mode & 0o777)
@@ -641,6 +642,7 @@ def test_update_installs_verified_copy_after_source_changes(tmp_path, monkeypatc
             package.write_bytes(b"replacement fixture")
             return SimpleNamespace(stdout="qsuite\n")
         assert argv[:2] == ["/usr/bin/dpkg", "--install"]
+        assert kwargs.get("timeout") is None
         path = Path(argv[2])
         assert path == inspected[-1]
         installed.append(path.read_bytes())
