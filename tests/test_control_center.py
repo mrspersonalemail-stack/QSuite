@@ -1,5 +1,10 @@
+import asyncio
 import json
+import os
+import threading
 import time
+import tty
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 import pytest
@@ -404,3 +409,73 @@ def test_allowed_package_action_queues_exactly_one_job(client, app, settings):
     assert response.status_code == 200, response.text
     rows = app.state.db.rows("SELECT id,operation FROM jobs")
     assert rows == [{"id": response.json()["job"], "operation": "security.scan"}]
+
+
+@pytest.fixture
+def pty_terminal(settings):
+    """The real terminal handler on a real PTY pair, driven as ASGI so the test controls backpressure."""
+    from cryptography.fernet import Fernet
+    from qsuite.api import create_app
+
+    master, slave = os.openpty()
+    tty.setraw(slave)
+
+    def broker(settings, operation, target="", **kwargs):
+        return ({"id": "f" * 32}, master) if operation == "terminal.open" else {}
+
+    app = create_app(settings.model_copy(update={"terminal_enabled": True}), Fernet.generate_key(), broker=broker)
+    app.state.auth.create_user("owner", PASSWORD, "owner")
+    token, _ = app.state.auth.login("owner", PASSWORD, None, "LOCAL")
+    issue = next(r.endpoint for r in app.routes if getattr(r, "path", None) == "/api/v1/terminal/ticket")
+    ticket = issue(actor=app.state.auth.session(token))["ticket"]
+    scope = {
+        "type": "websocket", "path": "/api/v1/terminal", "root_path": "", "query_string": b"",
+        "scheme": "ws", "client": ("LOCAL", 1), "server": ("testserver", 80), "subprotocols": [],
+        "headers": [(b"host", b"testserver"), (b"origin", b"http://testserver"),
+                    (b"cookie", f"qsuite-dev={token}".encode())],
+    }
+
+    async def serve(send, *messages):
+        inbox = asyncio.Queue()
+        for message in ({"type": "websocket.connect"}, {"type": "websocket.receive", "text": ticket}, *messages):
+            inbox.put_nowait(message)
+        await asyncio.wait_for(app(scope, inbox.get, send), 20)
+
+    terminal = SimpleNamespace(master=master, slave=slave, serve=serve)
+    yield terminal
+    if terminal.slave is not None:
+        os.close(terminal.slave)
+
+
+def test_terminal_output_survives_a_slow_consumer(pty_terminal, monkeypatch):
+    payload = b"".join(b"%07d\n" % i for i in range(40_000))  # Far more than 16 queued reads.
+    real_read, interrupted, sent = os.read, [], []
+
+    def read(fd, size):
+        if fd == pty_terminal.master and not interrupted:
+            interrupted.append(True)
+            raise BlockingIOError  # A spurious wakeup must not end the session.
+        return real_read(fd, size)
+
+    def child(slave):
+        view = memoryview(payload)
+        try:
+            while view:
+                view = view[os.write(slave, view) :]
+        finally:
+            os.close(slave)  # Real end of file, while the queue is still full.
+
+    async def send(message):
+        if message["type"] == "websocket.send" and not any("bytes" in m for m in sent):
+            await asyncio.sleep(0.5)  # Stall until the queue and the PTY buffer are full.
+        sent.append(message)
+
+    monkeypatch.setattr("qsuite.api.os.read", read)
+    slave, pty_terminal.slave = pty_terminal.slave, None
+    thread = threading.Thread(target=child, args=(slave,), daemon=True)
+    thread.start()
+    asyncio.run(pty_terminal.serve(send))
+    thread.join(5)
+    assert interrupted
+    assert b"".join(m.get("bytes", b"") for m in sent) == payload
+    assert sent[-1]["type"] == "websocket.close" and sent[-1]["code"] == 1000

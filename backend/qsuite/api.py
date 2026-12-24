@@ -656,17 +656,24 @@ def create_app(settings: Settings, key: bytes, *, broker=helper_request, news_tr
             loop = asyncio.get_running_loop()
             queue = asyncio.Queue(maxsize=16)
 
+            eof = False
+
             def ready():
+                nonlocal eof
+                if queue.full():
+                    # Leave the bytes (or EOF) in the PTY until output() makes room.
+                    loop.remove_reader(master)
+                    return
                 try:
                     data = os.read(master, 8192)
-                    if not data:
-                        data = b""
-                except (BlockingIOError, OSError):
+                except (BlockingIOError, InterruptedError):
+                    return
+                except OSError:
                     data = b""
-                if queue.full():
+                if not data:
+                    eof = True
                     loop.remove_reader(master)
-                else:
-                    queue.put_nowait(data)
+                queue.put_nowait(data)
 
             loop.add_reader(master, ready)
             db.audit(actor["username"], websocket.client.host, "terminal.open", "success", identifier)
@@ -677,7 +684,8 @@ def create_app(settings: Settings, key: bytes, *, broker=helper_request, news_tr
                     if not data:
                         return
                     await websocket.send_bytes(data)
-                    loop.add_reader(master, ready)
+                    if not eof:
+                        loop.add_reader(master, ready)
 
             async def input_stream():
                 nonlocal last_input
