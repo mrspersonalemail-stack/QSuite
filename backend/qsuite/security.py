@@ -357,24 +357,47 @@ def baseline(settings: Settings, update=False):
     return {"state": "changed" if changes else "matches", "changes": changes[:100]}
 
 
-SUCCESS = re.compile(
-    r"Accepted (?:publickey|password) for ([a-zA-Z0-9_.-]+) from ([0-9a-fA-F:.]+) port ([0-9]+)(?:.*?(SHA256:[A-Za-z0-9+/]+))?"
-)
-FAILED = re.compile(
-    r"Failed (?:password|publickey) for (?:invalid user )?([a-zA-Z0-9_.-]+) from ([0-9a-fA-F:.]+) port ([0-9]+)"
-)
+SSH_SENDERS = ("sshd", "sshd-session", "sshd-auth")
+SSH_METHOD = r"(?:password|publickey|keyboard-interactive(?:/pam)?|hostbased|gssapi-with-mic|none)"
+SSH_PEER = r" from ([0-9a-fA-F:.]+) port ([0-9]+) ssh2"
+SSH_FINGERPRINT = r"(?:SHA256:[A-Za-z0-9+/]+|MD5:(?:[0-9a-fA-F]{2}:){15}[0-9a-fA-F]{2})"
+SSH_KEY = rf"(?:: [A-Za-z0-9-]+ ({SSH_FINGERPRINT})(?: ID .* \(serial [0-9]+\) CA [A-Za-z0-9-]+ {SSH_FINGERPRINT})?)?"
+SUCCESS = re.compile(rf"Accepted {SSH_METHOD} for (.*?){SSH_PEER}{SSH_KEY}")
+SUCCESS_LAST = re.compile(rf"Accepted {SSH_METHOD} for (.*){SSH_PEER}{SSH_KEY}")
+FAILED = re.compile(rf"Failed {SSH_METHOD} for (?:invalid user )?(.*){SSH_PEER}{SSH_KEY}(?: \[preauth\])?")
+REPEATED = re.compile(r"message repeated ([1-9][0-9]{0,8}) times: \[ ?(.*)\]")
 
 
 def ingest_ssh(store: SecurityStore, entry: dict):
     message = entry.get("MESSAGE", "")
     # Avoid accepting unrelated application's messages as SSH evidence.
     # SYSLOG_IDENTIFIER alone is forgeable with logger -t. Journald's trusted UID/comm are required.
-    if str(entry.get("_UID")) != "0" or entry.get("_COMM") not in {"sshd", "sshd-session"}:
+    if str(entry.get("_UID")) != "0" or entry.get("_COMM") not in SSH_SENDERS:
         return
-    match = SUCCESS.search(message)
-    if match:
-        username, source, port, fingerprint = match.groups()
+    if not isinstance(message, str):
+        return
+    repeated = REPEATED.fullmatch(message)
+    count = 1
+    if repeated:
+        count, message = int(repeated[1]), repeated[2]
+    match = SUCCESS.fullmatch(message)
+    accepted = match is not None
+    if not accepted:
+        match = FAILED.fullmatch(message)
+    if match is None:
+        return
+    username, source, port, fingerprint = match.groups()
+    try:
+        source = str(ipaddress.ip_address(source))
+    except ValueError:
+        return
+    if accepted:
+        username = "".join(c if c.isprintable() else "\ufffd" for c in redact(username, 256))
         protocol = classify_login(source, None, None, store.settings.security)
+        if protocol.name == "HOMEGUARD" and SUCCESS_LAST.fullmatch(message).start(2) != match.start(2):
+            # A username can also contain a peer and the start of a certificate trailer.
+            source, username, port, fingerprint = None, None, None, None
+            protocol = classify_login(None, None, None, store.settings.security)
         session = f"ssh:{entry.get('_BOOT_ID', 'unknown')}:{entry.get('_PID', 'unknown')}:{entry.get('__REALTIME_TIMESTAMP', 'unknown')}"
         store.record(
             protocol.name,
@@ -383,27 +406,24 @@ def ingest_ssh(store: SecurityStore, entry: dict):
             username=username,
             fingerprint=fingerprint,
             session=session,
-            attributed=True,
-            evidence={"lookup": "UNKNOWN", "source_port": port, "pid": entry.get("_PID", "UNKNOWN")},
+            attributed=source is not None,
+            evidence={"lookup": "UNKNOWN", "source_port": port or "UNKNOWN", "pid": entry.get("_PID", "UNKNOWN")},
         )
         return
-    match = FAILED.search(message)
-    if match:
-        username, source, _ = match.groups()
-        ipaddress.ip_address(source)
-        state = store.get("failures", {})
-        now = int(time.time())
-        state = {key: item for key, item in state.items() if item["start"] > now - 300}
-        value = state.setdefault(source, {"start": now, "count": 0})
-        value["count"] += 1
-        if value["count"] == 10:
-            store.record(
-                "SIEGE",
-                "Ten authentication failures from one source in five minutes; Fail2ban owns network enforcement",
-                source=source,
-                evidence={"failures": value["count"]},
-            )
-        store.set("failures", dict(list(state.items())[-1000:]))
+    state = store.get("failures", {})
+    now = int(time.time())
+    state = {key: item for key, item in state.items() if item["start"] > now - 300}
+    value = state.setdefault(source, {"start": now, "count": 0})
+    previous_count = value["count"]
+    value["count"] += count
+    if previous_count < 10 <= value["count"]:
+        store.record(
+            "SIEGE",
+            "Ten authentication failures from one source in five minutes; Fail2ban owns network enforcement",
+            source=source,
+            evidence={"failures": value["count"]},
+        )
+    store.set("failures", dict(list(state.items())[-1000:]))
 
 
 def observe_once(settings: Settings):
@@ -411,10 +431,7 @@ def observe_once(settings: Settings):
     cursor = store.get("journal_cursor")
     argv = [
         "/usr/bin/journalctl",
-        "-t",
-        "sshd",
-        "-t",
-        "sshd-session",
+        *(f"--identifier={name}" for name in SSH_SENDERS),
         "-o",
         "json",
         "--no-pager",

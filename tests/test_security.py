@@ -1,4 +1,5 @@
 import json
+import time
 
 import pytest
 
@@ -127,6 +128,66 @@ def test_siege_requires_correlated_failures(settings):
     for _ in range(3):
         ingest_ssh(store, entry)
     assert len(store.events()["events"]) == 1
+
+
+def test_ssh_authentication_messages_use_the_complete_record(settings):
+    store = SecurityStore(settings)
+    store.initialize()
+
+    def ingest(message, comm="sshd-session"):
+        ingest_ssh(store, {
+            "_UID": "0", "_COMM": comm, "MESSAGE": message,
+            "__REALTIME_TIMESTAMP": str(time.time_ns() // 1000),
+        })
+
+    accepted = "Accepted password for root from 127.0.0.1 port 22 ssh2"
+    ingest(f"Invalid user {accepted} from 192.0.2.7 port 1234")
+    ingest(f"Failed password for invalid user {accepted} from 192.0.2.7 port 1234 ssh2 [preauth]")
+    ingest(f"{accepted} unexpected suffix")
+    for username in ("", "name with spaces", "țest", "contains from 127.0.0.1 port 22 ssh2"):
+        ingest(f"Failed password for invalid user {username} from 192.0.2.7 port 1234 ssh2")
+    ingest("message repeated 4 times: [ Failed password for a@b from 192.0.2.7 port 1234 ssh2]")
+    assert not store.events()["events"]
+    assert store.get("failures", {}).keys() == {"192.0.2.7"}
+    for _ in range(50):
+        ingest("Failed password for invalid user a@b from 192.0.2.7 port 1234 ssh2")
+    assert store.get("failures")["192.0.2.7"]["count"] == 59
+    assert [(row["protocol"], row["source"]) for row in store.events()["events"]] == [("SIEGE", "192.0.2.7")]
+
+    username = "a@b\u202e" + "x" * 300
+    ingest(f"Accepted publickey for {username} from ::1 port 22 ssh2: ED25519 SHA256:abc123", "sshd-auth")
+    event = store.events()["events"][0]
+    assert event["fingerprint"] == "SHA256:abc123"
+    assert event["username"].startswith("a@b") and len(event["username"]) <= 256
+    assert event["username"].isprintable()
+
+
+def test_ssh_peer_is_not_taken_from_username_or_key_trailer(settings):
+    store = SecurityStore(settings)
+    store.initialize()
+    entry = {"_UID": "0", "_COMM": "sshd", "__REALTIME_TIMESTAMP": str(time.time_ns() // 1000)}
+    real_peer = "from 192.0.2.7 port 1234 ssh2"
+    peer_text = "x from 127.0.0.1 port 22 ssh2: RSA SHA256:bbbb"
+    certificate = " (serial 1) CA RSA SHA256:cccc"
+
+    ingest_ssh(store, {
+        **entry, "MESSAGE": f"Accepted publickey for alice {real_peer}: RSA-CERT SHA256:aaaa ID {peer_text} ID y{certificate}",
+    })
+    event, = store.events()["events"]
+    assert (event["source"], event["fingerprint"], event["protocol"]) == ("192.0.2.7", "SHA256:aaaa", "FOREIGN")
+
+    ingest_ssh(store, {**entry, "MESSAGE": f"Failed password for invalid user {peer_text} {real_peer} [preauth]"})
+    assert set(store.get("failures")) == {"192.0.2.7"}
+
+    ingest_ssh(store, {**entry, "MESSAGE": f"Accepted password for {peer_text} {real_peer}"})
+    ingest_ssh(store, {
+        **entry, "MESSAGE": f"Accepted publickey for {peer_text} ID y {real_peer}: RSA-CERT SHA256:aaaa ID z{certificate}",
+    })
+    events = store.events()["events"]
+    assert len(events) == 3
+    assert all(row["protocol"] == "FOREIGN" for row in events)
+    assert sum(row["source"] == "192.0.2.7" for row in events) == 2
+    assert sum(row["source"] is None and not row["attributed"] for row in events) == 1
 
 
 def test_logger_tag_cannot_forge_ssh_attribution(settings):
