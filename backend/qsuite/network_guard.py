@@ -31,6 +31,8 @@ BEGIN = "# BEGIN QSUITE VPN PROTECTION\n"
 END = "# END QSUITE VPN PROTECTION\n"
 ENTRY = "/opt/qsuite/current/venv/bin/qsuite-network-guard"
 TIMER = "qsuite-network-guard-refresh.timer"
+UFW_FILES = ("before.rules", "before6.rules", "before.init")
+UFW_FAMILIES = (("iptables", "ufw"), ("ip6tables", "ufw6"))
 SOURCES = {
     "vpn4": ("https://raw.githubusercontent.com/X4BNet/lists_vpn/main/output/vpn/ipv4.txt", 1000),
     "vpn6": ("https://raw.githubusercontent.com/X4BNet/lists_vpn/main/output/vpn/ipv6.txt", 50),
@@ -154,13 +156,12 @@ def apply_sets(values):
 
 
 def remove_block(text):
-    if BEGIN not in text and END not in text:
+    begin, end = (list(re.finditer(re.escape(marker.rstrip("\n")) + r"\r?\n", text)) for marker in (BEGIN, END))
+    if not begin and not end:
         return text
-    if text.count(BEGIN) != 1 or text.count(END) != 1:
+    if len(begin) != 1 or len(end) != 1 or begin[0].end() > end[0].start():
         raise GuardError("ambiguous managed UFW block")
-    before, rest = text.split(BEGIN)
-    _, after = rest.split(END)
-    return before + after
+    return text[:begin[0].start()] + text[end[0].end():]
 
 
 def rule_block(v6=False):
@@ -179,66 +180,126 @@ def rule_block(v6=False):
 def firewall(enabled):
     """Modify only tagged UFW framework blocks, retaining unrelated rules and bans."""
     old = {}
+    errors = []
     try:
-        names = ("before.init", "before.rules", "before6.rules") if enabled else ("before.rules", "before6.rules", "before.init")
+        names = ("before.init", *UFW_FILES[:2]) if enabled else UFW_FILES
         for name in names:
             path = UFW / name
-            check_root_file(path)
-            text, mode = path.read_text(), path.stat().st_mode & 0o777
-            clean = remove_block(text)
-            after = clean
-            if enabled:
-                if name.endswith(".rules"):
-                    marker = "# End required lines\n"
-                    if clean.count(marker) != 1:
-                        raise GuardError("unrecognized UFW framework layout")
-                    after = clean.replace(marker, marker + rule_block(name == "before6.rules"), 1)
-                else:
-                    marker = 'case "$1" in'
-                    if clean.count(marker) != 1:
-                        raise GuardError("unrecognized UFW init hook")
-                    fallback = "".join(
-                        f"        /usr/sbin/ipset create {n} hash:net family {family} maxelem 262144 -exist\n"
-                        for n, family in (("qng_deny4", "inet"), ("qng_deny6", "inet6"),
-                                          ("qng_allow4", "inet"), ("qng_allow6", "inet6"))
-                    )
-                    hook = BEGIN + f'if [ "$1" = start ]; then\n    if ! {ENTRY} restore; then\n' + fallback + '        echo "QSecurity: offline restore unavailable; baseline UFW retained" >&2\n    fi\nfi\n' + END
-                    after = clean.replace(marker, hook + marker, 1)
-            if after != text:
-                old[path] = (text, mode)
-                # before.init is a supported UFW hook, not an independent nftables controller.
-                atomic(path, after, 0o750 if name == "before.init" else mode)
-        if old or observed() != enabled:
+            try:
+                try:
+                    check_root_file(path)
+                    with path.open(newline="") as handle:
+                        text = handle.read()
+                    mode = path.stat().st_mode & 0o777
+                except FileNotFoundError:
+                    if enabled:
+                        raise
+                    continue
+                clean = remove_block(text)
+                after = clean
+                if enabled:
+                    if name.endswith(".rules"):
+                        markers = re.findall(r"# End required lines\r?\n", clean)
+                        if len(markers) != 1:
+                            raise GuardError("unrecognized UFW framework layout")
+                        marker = markers[0]
+                        after = clean.replace(marker, marker + rule_block(name == "before6.rules"), 1)
+                    else:
+                        marker = 'case "$1" in'
+                        if clean.count(marker) != 1:
+                            raise GuardError("unrecognized UFW init hook")
+                        fallback = "".join(
+                            f"        /usr/sbin/ipset create {n} hash:net family {family} maxelem 262144 -exist\n"
+                            for n, family in (("qng_deny4", "inet"), ("qng_deny6", "inet6"),
+                                              ("qng_allow4", "inet"), ("qng_allow6", "inet6"))
+                        )
+                        hook = BEGIN + f'if [ "$1" = start ]; then\n    if ! {ENTRY} restore; then\n' + fallback + '        echo "QSecurity: offline restore unavailable; baseline UFW retained" >&2\n    fi\nfi\n' + END
+                        after = clean.replace(marker, hook + marker, 1)
+                if after != text:
+                    old[path] = (text, mode)
+                    # before.init is a supported UFW hook, not an independent nftables controller.
+                    atomic(path, after, 0o750 if enabled and name == "before.init" else mode)
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                if enabled:
+                    raise
+                errors.append(f"{name}: {exc}")
+        if enabled and (old or not observed()):
             for program, name in (("iptables-restore", "before.rules"), ("ip6tables-restore", "before6.rules")):
                 run(["/usr/sbin/" + program, "--test", "--noflush"], data=(UFW / name).read_text())
             run(["/usr/sbin/ufw", "reload"])
-            if observed() != enabled:
+            if not observed():
                 raise GuardError("effective UFW VPN policy failed verification")
-            if not enabled:
-                # UFW flushes only its built-in list of framework chains. Its
-                # custom extension chains otherwise retain dangling ipset refs.
-                # After removing our input jumps, retire only our owned chains.
-                for program, chain in (("iptables", "ufw-qnetguard"), ("ip6tables", "ufw6-qnetguard")):
-                    run(["/usr/sbin/" + program, "-F", chain], required=False)
-                    run(["/usr/sbin/" + program, "-X", chain], required=False)
     except BaseException:
-        for path, (text, mode) in old.items():
-            atomic(path, text, mode)
-        if old:
+        # Disable is resumable. Restore files only if an enable transaction fails.
+        if enabled and old:
+            for path, (text, mode) in old.items():
+                atomic(path, text, mode)
             run(["/usr/sbin/ufw", "reload"], required=False)
         raise
 
+    if not enabled:
+        remove_kernel_rules(errors)
+        if errors:
+            raise GuardError("\n".join(errors))
+
+
+def kernel_family_rules(program, prefix):
+    lines = []
+    if shutil.which(program):
+        result = run(["/usr/sbin/" + program, "-S"], required=False)
+        if result.returncode == 0:
+            lines = result.stdout.splitlines()
+        elif not any(message in result.stderr for message in (
+            "Table does not exist", "Address family not supported by protocol", "Protocol not supported",
+        )):
+            raise GuardError("cannot inspect UFW VPN policy in " + program)
+    chain = prefix + "-qnetguard"
+    return lines.count(f"-A {prefix}-before-input -j {chain}"), "-N " + chain in lines
+
+
+def kernel_rules():
+    return {program: kernel_family_rules(program, prefix) for program, prefix in UFW_FAMILIES}
+
+
+def remove_kernel_rules(errors):
+    for program, prefix in UFW_FAMILIES:
+        try:
+            jumps, exists = kernel_family_rules(program, prefix)
+            if not (jumps or exists):
+                continue
+            command = "/usr/sbin/" + program
+            chain = prefix + "-qnetguard"
+            for _ in range(jumps):
+                run([command, "-D", prefix + "-before-input", "-j", chain], required=False)
+            if exists:
+                # UFW flushes only its built-in framework chains. Retire our extension
+                # chains explicitly after removing the jumps that reference them.
+                run([command, "-F", chain], required=False)
+                run([command, "-X", chain], required=False)
+            if any(kernel_family_rules(program, prefix)):
+                raise GuardError("UFW VPN policy cleanup incomplete; reconcile again")
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            errors.append(f"{program}: {exc}")
+
 
 def observed():
-    if not all(shutil.which(p) for p in ("iptables", "ip6tables")):
-        return False
-    return all(run(["/usr/sbin/" + program, "-C", chain, "-j", guard], required=False).returncode == 0
-               for program, chain, guard in (("iptables", "ufw-before-input", "ufw-qnetguard"),
-                                             ("ip6tables", "ufw6-before-input", "ufw6-qnetguard")))
+    return all(jumps for jumps, _ in kernel_rules().values())
 
 
 def save_status(settings, value=None, *, phase="ready"):
-    data = {"enabled": settings.security.vpn_protection_enabled if settings else False, "active": observed(),
+    rules = kernel_rules()
+    artifacts = [bool(item) for family in rules.values() for item in family]
+    for name in UFW_FILES:
+        try:
+            path = UFW / name
+            check_root_file(path)
+            contents = path.read_bytes()
+        except FileNotFoundError:
+            contents = b""
+        artifacts.append(any(line.endswith((BEGIN.rstrip("\n").encode(), END.rstrip("\n").encode()))
+                             for line in contents.splitlines()))
+    data = {"enabled": settings.security.vpn_protection_enabled if settings else False,
+            "active": all(jumps for jumps, _ in rules.values()), "partial": any(artifacts) and not all(artifacts),
             "observed": time.time(), "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
             "phase": phase, "updated": value.get("updated") if value else None,
             "feed_counts": {k: len(v) for k, v in value["feeds"].items()} if value else {}}
@@ -247,7 +308,7 @@ def save_status(settings, value=None, *, phase="ready"):
 
 
 def status(settings):
-    result = {"enabled": settings.security.vpn_protection_enabled, "active": False,
+    result = {"enabled": settings.security.vpn_protection_enabled, "active": False, "partial": None,
               "available": bool(shutil.which("ufw") and shutil.which("ipset") and Path(ENTRY).is_file()),
               "phase": "disabled", "updated": None, "observed": None, "feed_counts": {},
               "limitations": "Known exits only. Unlisted/residential proxies may evade IP lists; false positives are possible."}
@@ -259,6 +320,7 @@ def status(settings):
         saved = json.loads(path.read_text())
         if saved.get("boot_id") == Path("/proc/sys/kernel/random/boot_id").read_text().strip():
             result.update({k: saved[k] for k in ("active", "phase", "updated", "observed", "feed_counts")})
+            result["partial"] = saved.get("partial")
     if result["enabled"] and not result["active"]:
         result["phase"] = "pending or degraded"
     elif result["enabled"] and (not result["updated"] or time.time() - result["updated"] > 43200):
@@ -348,11 +410,7 @@ def execute(action):
         if action == "remove":
             # Always use the disable transaction, regardless of config or IPv4
             # markers: removal must also retire an orphaned IPv6 block/hook.
-            if any((UFW / name).exists() for name in ("before.rules", "before6.rules", "before.init")):
-                firewall(False)
-                for program, chain in (("iptables", "ufw-qnetguard"), ("ip6tables", "ufw6-qnetguard")):
-                    run(["/usr/sbin/" + program, "-F", chain], required=False)
-                    run(["/usr/sbin/" + program, "-X", chain], required=False)
+            firewall(False)
             if shutil.which("ipset"):
                 for name in ("qng_deny4", "qng_deny6", "qng_allow4", "qng_allow6"):
                     for target in (name, name + "_next"):
@@ -363,8 +421,14 @@ def execute(action):
             return save_status(settings, phase="removed; explicit reconciliation required")
         enabled = settings.security.vpn_protection_enabled
         if not enabled:
-            if (UFW / "before.rules").exists() and BEGIN in (UFW / "before.rules").read_text():
+            try:
                 firewall(False)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                try:
+                    save_status(settings, phase="firewall cleanup incomplete")
+                except (OSError, ValueError, subprocess.TimeoutExpired):
+                    pass
+                raise
             if action == "reconcile":
                 run(["/usr/bin/systemctl", "disable", "--now", TIMER])
             return save_status(settings)

@@ -60,7 +60,11 @@ def test_set_update_failure_swaps_back_already_changed_sets(monkeypatch):
 @pytest.fixture
 def firewall_files(tmp_path, monkeypatch):
     monkeypatch.setattr(ng, "UFW", tmp_path)
+    monkeypatch.setattr(ng, "ENTRY", str(tmp_path / "network-guard"))
     monkeypatch.setattr(ng, "check_root_file", lambda p: None)
+    read_text = ng.Path.read_text
+    monkeypatch.setattr(ng.Path, "read_text", lambda path, *a, **kw: "fixture-boot"
+                        if str(path) == "/proc/sys/kernel/random/boot_id" else read_text(path, *a, **kw))
     originals = {"before.rules": "*filter\n:ufw-before-input - [0:0]\n# End required lines\n-A ufw-before-input -s 8.8.4.4 -j DROP\nCOMMIT\n",
                  "before6.rules": "*filter\n:ufw6-before-input - [0:0]\n# End required lines\nCOMMIT\n",
                  "before.init": '#!/bin/sh\ncase "$1" in\nstart) ;;\nesac\n'}
@@ -71,10 +75,39 @@ def firewall_files(tmp_path, monkeypatch):
     return tmp_path, originals
 
 
-def test_firewall_enable_disable_preserves_other_rules_and_is_idempotent(firewall_files, monkeypatch):
-    root, originals = firewall_files
+@pytest.fixture
+def firewall_kernel(firewall_files, monkeypatch):
+    root, _ = firewall_files
     calls = []
-    monkeypatch.setattr(ng, "run", lambda argv, **kw: calls.append(argv))
+    rules = {"iptables": [], "ip6tables": []}
+    monkeypatch.setattr(ng.shutil, "which", lambda p: "/usr/sbin/" + p)
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        program, action, *args = argv
+        program = program.rsplit("/", 1)[-1]
+        if program == "ufw" and action == "reload":
+            for name, tool, prefix in (("before.rules", "iptables", "ufw"), ("before6.rules", "ip6tables", "ufw6")):
+                chain = prefix + "-qnetguard"
+                if ng.BEGIN in (root / name).read_text():
+                    rules[tool] = ["-N " + chain, f"-A {prefix}-before-input -j {chain}"]
+        if program in rules:
+            family = rules[program]
+            if action == "-S":
+                return SimpleNamespace(returncode=0, stdout="\n".join(family))
+            if action == "-D":
+                family.remove("-A " + " ".join(args))
+            if action == "-X":
+                family.remove("-N " + args[0])
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(ng, "run", run)
+    return calls, rules, run
+
+
+def test_firewall_enable_disable_preserves_other_rules_and_is_idempotent(firewall_files, firewall_kernel):
+    root, originals = firewall_files
+    calls, _, _ = firewall_kernel
     ng.firewall(True)
     assert "-s 8.8.4.4 -j DROP" in (root / "before.rules").read_text()
     first = len(calls)
@@ -97,6 +130,96 @@ def test_firewall_native_validation_failure_restores_files(firewall_files, monke
     with pytest.raises(ValueError):
         ng.firewall(True)
     assert all((root / name).read_text() == text for name, text in originals.items())
+
+
+def test_disabled_reconcile_finishes_interrupted_cleanup(firewall_files, firewall_kernel, monkeypatch):
+    root, originals = firewall_files
+    calls, rules, kernel_run = firewall_kernel
+    settings = Settings()
+    monkeypatch.setattr(ng, "ROOT", root / "state")
+    monkeypatch.setattr(ng.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(ng, "load", lambda **kw: settings)
+    ipv6 = True
+    monkeypatch.setattr(ng.shutil, "which", lambda p: "/usr/sbin/" + p if ipv6 or p != "ip6tables" else None)
+    ng.ROOT.mkdir()
+    managed = (ng.BEGIN + "managed content\n" + ng.END).replace("\n", "\r\n")
+    # Keep a CRLF line outside the managed block in each file.
+    originals = {name: "# untouched\r\n" + text for name, text in originals.items()}
+    for completed in range(1, 4):
+        for index, (name, text) in enumerate(originals.items()):
+            (root / name).write_bytes((text + (managed if index >= completed else "")).encode())
+        ipv6 = completed != 3
+        if not ipv6:
+            (root / "before6.rules").unlink()
+        unrelated = "-A ufw-before-input -s 8.8.4.4/32 -j DROP"
+        rules["iptables"] = [unrelated]
+        if not ipv6:
+            rules["iptables"] += ["-N ufw-qnetguard", "-A ufw-before-input -j ufw-qnetguard"]
+        rules["ip6tables"] = ["-N ufw6-qnetguard"] if ipv6 else []
+        ng.save_status(settings)
+        before = ng.status(settings)
+        result = ng.execute("reconcile")
+        assert all((root / name).read_bytes() == text.encode() for name, text in originals.items()
+                   if ipv6 or name != "before6.rules")
+        assert (root / "before6.rules").exists() == ipv6
+        assert rules == {"iptables": [unrelated], "ip6tables": []}
+        assert before["active"] is False and before["partial"] is True
+        assert result["active"] is False and result["partial"] is False
+        assert ng.status(settings)["partial"] is False
+
+    assert ["/usr/sbin/ufw", "reload"] not in calls
+    originals.pop("before6.rules")
+    calls.clear()
+    files = {name: (root / name).stat().st_ino for name in originals}
+    ng.execute("reconcile")
+    assert all(action == "-S" for program, action, *_ in calls if program != "/usr/bin/systemctl")
+    assert {name: (root / name).stat().st_ino for name in originals} == files
+    assert all((root / name).read_bytes() == text.encode() for name, text in originals.items())
+    state = ng.ROOT / "status.json"
+    legacy = json.loads(state.read_text())
+    del legacy["partial"]
+    state.write_text(json.dumps(legacy))
+    assert ng.status(settings)["partial"] is None
+
+    def fail_delete(argv, **kwargs):
+        if argv[1] == "-X":
+            return SimpleNamespace(returncode=1)
+        return kernel_run(argv, **kwargs)
+
+    rules["iptables"].append("-N ufw-qnetguard")
+    monkeypatch.setattr(ng, "run", fail_delete)
+    with pytest.raises(ng.GuardError, match="cleanup incomplete"):
+        ng.execute("reconcile")
+    assert ng.status(settings)["partial"] is True
+    monkeypatch.setattr(ng, "run", kernel_run)
+    assert ng.execute("reconcile")["partial"] is False
+
+
+def test_disable_cleans_other_files_and_ipv4_despite_errors(firewall_files, firewall_kernel, monkeypatch):
+    root, originals = firewall_files
+    _, rules, kernel_run = firewall_kernel
+    ng.firewall(True)
+    path = root / "before.rules"
+    ambiguous = path.read_bytes() + ng.BEGIN.encode()
+    path.write_bytes(ambiguous)
+    unrelated = "-A ufw-before-input -s 8.8.4.4/32 -j DROP"
+    rules["iptables"].append(unrelated)
+    ipv6_rules = rules["ip6tables"].copy()
+
+    def run(argv, **kwargs):
+        if argv == ["/usr/sbin/ip6tables", "-S"]:
+            return SimpleNamespace(returncode=1, stderr="unexpected inspection error")
+        return kernel_run(argv, **kwargs)
+
+    monkeypatch.setattr(ng, "run", run)
+    with pytest.raises(ng.GuardError) as error:
+        ng.firewall(False)
+    assert path.read_bytes() == ambiguous
+    for name in ("before6.rules", "before.init"):
+        assert (root / name).read_text() == originals[name]
+    assert rules == {"iptables": [unrelated], "ip6tables": ipv6_rules}
+    assert "before.rules: ambiguous managed UFW block" in str(error.value)
+    assert "cannot inspect UFW VPN policy in ip6tables" in str(error.value)
 
 
 def test_failed_download_keeps_cached_lists_and_kernel_sets(tmp_path, monkeypatch, feeds):
@@ -261,15 +384,13 @@ def test_redirects_cannot_contact_another_origin_or_plain_http():
             ng.SameOriginRedirect().redirect_request(request, None, 302, "redirect", {}, target)
 
 
-def test_package_removal_cleans_owned_objects_even_with_ipv4_marker_missing(firewall_files, tmp_path, monkeypatch):
+def test_package_removal_cleans_owned_objects_even_with_ipv4_marker_missing(firewall_files, firewall_kernel, tmp_path, monkeypatch):
     root, originals = firewall_files
     state = root / "state"
     monkeypatch.setattr(ng, "ROOT", state)
     monkeypatch.setattr(ng.os, "geteuid", lambda: 0)
     monkeypatch.setattr(ng, "load", lambda **kw: (_ for _ in ()).throw(ValueError("invalid config.toml")))
-    monkeypatch.setattr(ng.shutil, "which", lambda p: "/usr/sbin/" + p)
-    calls = []
-    monkeypatch.setattr(ng, "run", lambda argv, **kw: (calls.append(argv) or SimpleNamespace(returncode=0, stdout="Status: active")))
+    calls, _, _ = firewall_kernel
     monkeypatch.setattr(ng, "download", lambda *a: pytest.fail("removal must be offline"))
     ng.firewall(True)
     (root / "before.rules").write_text(originals["before.rules"])
@@ -311,19 +432,20 @@ def test_package_removal_cleans_owned_objects_even_with_ipv4_marker_missing(fire
         package.main()
 
 
-def test_failed_set_destruction_records_removed_firewall(firewall_files, monkeypatch):
+def test_failed_set_destruction_records_removed_firewall(firewall_files, firewall_kernel, monkeypatch):
     root, originals = firewall_files
     monkeypatch.setattr(ng, "ROOT", root / "state")
     monkeypatch.setattr(ng.os, "geteuid", lambda: 0)
-    monkeypatch.setattr(ng.shutil, "which", lambda p: "/usr/sbin/" + p)
+    _, _, kernel_run = firewall_kernel
     monkeypatch.setattr(ng, "load", lambda **kw: pytest.fail("remove must not load config"))
-    monkeypatch.setattr(ng, "run", lambda *a, **k: SimpleNamespace(returncode=0))
     ng.firewall(True)
     ng.ROOT.mkdir()
     ng.save_status(Settings(security={"vpn_protection_enabled": True}))
 
     def run(argv, **kwargs):
-        return SimpleNamespace(returncode=1 if argv[1] == "destroy" else 0)
+        if argv[1] == "destroy":
+            return SimpleNamespace(returncode=1)
+        return kernel_run(argv, **kwargs)
 
     monkeypatch.setattr(ng, "run", run)
     with pytest.raises(ng.GuardError, match="ipset removal failed"):

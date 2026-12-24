@@ -65,12 +65,16 @@ UFW protection and reports degradation until refresh; it cannot claim VPN covera
 CIDRs where possible; exceptions cannot be broader than IPv4 /24 or IPv6 /48.
 No exception is created automatically for an administrator's changing WAN IP.
 Config application retains a rollback copy and replays the previous policy if
-service application fails. UFW syntax validation precedes reload, and a failed
-reload restores the previous framework files. Disabling removes only QSuite's
-marked blocks and stops/disables its refresh timer.
+service application fails. On enable, UFW syntax validation precedes reload,
+and a failed reload restores the previous framework files. Disabling removes
+QSuite's marked blocks, boot hook and live chains, and stops its refresh timer.
+Repeated disable reconciles leftover components without reloading UFW.
 
 The dashboard reports the **last observed** firewall state and successful feed
 timestamp, not an assurance that unrelated root changes cannot alter netfilter.
+The status action and API also report `partial` when the last observation found
+some of the managed files or rules missing while others remained. Older status
+snapshots omit this observation, which is returned as `null`.
 Feeds older than 12 hours are reported stale. Inspect the dedicated unit journals
 if updates fail; there is no real webhook transmission during activation.
 
