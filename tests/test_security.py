@@ -1,13 +1,17 @@
+import hashlib
 import json
+import os
+from pathlib import Path
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from qsuite.config import SecurityPolicy
 from qsuite.protocols import PROTOCOLS, classify_login, correlate, notification
-from qsuite.security import SecurityStore, baseline, ingest_ssh, scan
+from qsuite.security import SecurityStore, baseline, ingest_ssh, observe_once, scan
 
 
 def test_named_protocols_exist():
@@ -229,6 +233,152 @@ def test_integrity_needs_approval_and_deduplicates(settings, tmp_path):
     assert all(e["attributed"] == 0 for e in store.events()["events"])
 
 
+def test_baseline_preserves_hashes_under_symlink_roots(settings, tmp_path):
+    directory = tmp_path / "directory"
+    directory.mkdir()
+    (directory / "child").write_bytes(b"child")
+    target = tmp_path / "file"
+    target.write_bytes(b"file")
+    dir_link = tmp_path / "dir-link"
+    dir_link.symlink_to(directory, target_is_directory=True)
+    file_link = tmp_path / "file-link"
+    file_link.symlink_to(target)
+    settings = settings.model_copy(update={
+        "security": settings.security.model_copy(update={"protected_roots": [str(dir_link), str(file_link)]}),
+    })
+    store = SecurityStore(settings)
+    store.initialize()
+    with store.connect() as c:
+        for path in (dir_link / "child", file_link):
+            info = path.stat()
+            c.execute("INSERT INTO baseline VALUES(?,?,?,?)", (
+                str(path), hashlib.sha256(path.read_bytes()).hexdigest(), info.st_mode & 0o7777, info.st_uid,
+            ))
+
+    assert baseline(settings)["changes"] == [str(dir_link), str(file_link)]
+    assert [row["protocol"] for row in store.events()["events"]] == ["RAVEN"]
+    assert baseline(settings, True)["approved_files"] == 4
+    assert set(store.get("baseline_links")) == {str(dir_link), str(file_link)}
+    assert baseline(settings)["state"] == "matches"
+
+    target.write_bytes(b"changed")
+    (directory / "child").write_bytes(b"changed")
+    assert baseline(settings)["changes"] == [str(dir_link / "child"), str(file_link)]
+    assert sum(row["protocol"] == "FORGE" for row in store.events()["events"]) == 2
+
+
+def test_unapproved_symlink_retarget_and_replacement_are_reported(settings, tmp_path):
+    settings = settings.model_copy(update={
+        "security": settings.security.model_copy(update={"protected_roots": [str(tmp_path / "protected")]}),
+    })
+    root = tmp_path / "protected"
+    root.mkdir()
+    (root / "file").write_bytes(b"fixture")
+    store = SecurityStore(settings)
+    store.initialize()
+    baseline(settings, True)
+    with store.connect() as c:
+        c.execute("DELETE FROM state WHERE key = 'baseline_links'")
+
+    retargeted = root / "retargeted"
+    replaced = root / "replaced"
+    retargeted.symlink_to("file")
+    replaced.symlink_to("file")
+    baseline(settings)
+    notice, = [row for row in store.events()["events"] if row["protocol"] == "RAVEN"]
+
+    retargeted.unlink()
+    retargeted.symlink_to("other")
+    replacement = tmp_path / "replacement"
+    replacement.symlink_to("file")
+    replacement.replace(replaced)
+    baseline(settings)
+    baseline(settings)
+    events = store.events()["events"]
+    assert [row["id"] for row in events if row["protocol"] == "RAVEN"] == [notice["id"]]
+    alerts = [json.loads(row["evidence"])["path"] for row in events if row["protocol"] == "FORGE"]
+    assert sorted(alerts) == [str(replaced), str(retargeted)]
+
+
+def test_observation_skips_vanished_baseline_entries(settings, tmp_path, monkeypatch):
+    root = tmp_path / "protected"
+    root.mkdir()
+    settings = settings.model_copy(update={
+        "security": settings.security.model_copy(update={"protected_roots": [str(root)]}),
+    })
+    store = SecurityStore(settings)
+    store.initialize()
+    (root / "kept").write_bytes(b"fixture")
+    baseline(settings, True)
+    before_lstat, before_readlink, before_read = (root / name for name in ("lstat", "readlink", "read"))
+    before_lstat.touch()
+    before_readlink.symlink_to("kept")
+    before_read.touch()
+
+    def vanish_at(operation, doomed):
+        def run(path, *args, **kwargs):
+            if path == doomed:
+                doomed.unlink()
+            return operation(path, *args, **kwargs)
+        return run
+
+    monkeypatch.setattr(Path, "lstat", vanish_at(Path.lstat, before_lstat))
+    monkeypatch.setattr(os, "readlink", vanish_at(os.readlink, before_readlink))
+    monkeypatch.setattr(Path, "read_bytes", vanish_at(Path.read_bytes, before_read))
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: SimpleNamespace(stdout="", returncode=0))
+    observe_once(settings)
+    assert store.get("heartbeat") is not None
+    assert list(root.iterdir()) == [root / "kept"]
+    assert [row["protocol"] for row in store.events()["events"]] == ["ALLCLEAR"]
+
+
+def test_legacy_baseline_notices_symlinks_once_and_requires_approval(settings, tmp_path):
+    root = tmp_path / "systemd" / "system"
+    root.mkdir(parents=True)
+    unit = root / "fixture.service"
+    unit.write_bytes(b"fixture")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "outside.service").write_bytes(b"outside")
+    links = [root / f"link-{i}" for i in range(7)]
+    links[0].symlink_to(outside, target_is_directory=True)
+    for link in links[1:]:
+        link.symlink_to("missing.service")
+
+    settings = settings.model_copy(
+        update={"security": settings.security.model_copy(update={"protected_roots": [str(root)]})}
+    )
+    store = SecurityStore(settings)
+    store.initialize()
+    info = unit.stat()
+    with store.connect() as c:
+        c.execute(
+            "INSERT INTO baseline VALUES(?,?,?,?)",
+            (str(unit), hashlib.sha256(b"fixture").hexdigest(), info.st_mode & 0o7777, info.st_uid),
+        )
+    assert baseline(settings)["changes"] == list(map(str, links))
+    assert baseline(settings)["state"] == "changed"
+    notice, = store.events()["events"]
+    assert notice["protocol"] == "RAVEN" and "7 existing symbolic links" in notice["summary"]
+    assert str(links[0]) in notice["summary"] and str(links[-1]) not in notice["summary"]
+    assert store.summary()["baseline_files"] == 1
+    assert baseline(settings, True)["approved_files"] == 8
+    assert store.get("baseline_links")[str(links[0])][0] == str(outside)
+    assert baseline(settings)["state"] == "matches"
+
+    links[0].unlink()
+    links[0].symlink_to("retargeted.service")
+    links[1].unlink()
+    new = root / "new-link"
+    new.symlink_to(unit)
+    expected = {str(links[0]), str(links[1]), str(new)}
+    assert set(baseline(settings)["changes"]) == expected
+    baseline(settings)
+    events = [row for row in store.events()["events"] if row["id"] != notice["id"] and row["protocol"] == "RAVEN"]
+    assert len(events) == 3
+    assert {json.loads(row["evidence"])["path"] for row in events} == expected
+
+
 def test_missing_scanner_is_degraded(settings, monkeypatch):
     store = SecurityStore(settings)
     store.initialize()
@@ -272,7 +422,6 @@ def test_scan_counts_raw_detections_and_reports_incomplete_coverage(settings, mo
 
 def test_security_delivery_streams_without_proxy_inheritance(settings, monkeypatch):
     import httpx
-    from types import SimpleNamespace
 
     store = SecurityStore(settings)
     store.initialize()

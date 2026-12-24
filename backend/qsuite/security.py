@@ -8,6 +8,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import ipaddress
+from itertools import chain
 import json
 import os
 from pathlib import Path
@@ -48,7 +49,10 @@ class SecurityStore:
         self.settings, self.path = settings, settings.security_database
 
     @contextlib.contextmanager
-    def connect(self, read_only=False):
+    def connect(self, read_only=False, *, connection=None):
+        if connection is not None:
+            yield connection
+            return
         c = sqlite3.connect(f"file:{self.path}?mode=ro" if read_only else self.path, uri=read_only, timeout=5)
         c.row_factory = sqlite3.Row
         if not read_only:
@@ -75,13 +79,13 @@ class SecurityStore:
             c.execute("PRAGMA user_version=1")
         os.chmod(self.path, 0o600)
 
-    def get(self, key, default=None):
-        with self.connect() as c:
+    def get(self, key, default=None, *, connection=None):
+        with self.connect(connection=connection) as c:
             row = c.execute("SELECT value FROM state WHERE key=?", (key,)).fetchone()
         return json.loads(row[0]) if row else default
 
-    def set(self, key, value):
-        with self.connect() as c:
+    def set(self, key, value, *, connection=None):
+        with self.connect(connection=connection) as c:
             c.execute(
                 "INSERT INTO state VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (key, json.dumps(value)),
@@ -100,6 +104,7 @@ class SecurityStore:
         confirmed_hostile=False,
         evidence=None,
         level=None,
+        connection=None,
     ):
         if protocol not in PROTOCOLS:
             raise ValueError("unknown protocol")
@@ -126,7 +131,7 @@ class SecurityStore:
         }
         safe_evidence = {k: redact(str(v), 256) for k, v in (evidence or {}).items() if k in allowed}
         incident = uuid.uuid4().hex if level >= 2 else None
-        with self.connect() as c:
+        with self.connect(connection=connection) as c:
             c.execute(
                 "INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
@@ -227,6 +232,9 @@ class SecurityStore:
                 "SELECT id,ts,kind,status,detections,summary FROM scans ORDER BY ts DESC LIMIT 10"
             ).fetchall()
             count = c.execute("SELECT count(*) FROM baseline").fetchone()[0]
+            links = c.execute("SELECT value FROM state WHERE key='baseline_links'").fetchone()
+            if links:
+                count += len(json.loads(links[0]))
             risk = [dict(row) for row in c.execute("SELECT * FROM risk ORDER BY updated DESC LIMIT 50")]
         return {
             "state": "observing",
@@ -305,55 +313,97 @@ class SecurityStore:
 
 
 def baseline(settings: Settings, update=False):
-    store, files = SecurityStore(settings), {}
+    store, files, links = SecurityStore(settings), {}, {}
+    link_values = {}
     for value in settings.security.protected_roots:
         root = Path(value)
-        if not root.exists():
-            continue
-        candidates = [root] if root.is_file() else root.rglob("*")
+        candidates = chain([root], root.rglob("*"))
         for path in candidates:
-            if len(files) >= 5000:
+            name = str(path)
+            try:
+                info = path.lstat()
+                if stat.S_ISLNK(info.st_mode):
+                    links[name] = (os.readlink(path), stat.S_IMODE(info.st_mode), info.st_uid)
+                    link_values[name] = [*links[name], info.st_dev, info.st_ino, info.st_ctime_ns]
+                    if path == root:
+                        info = root.stat()
+                if stat.S_ISREG(info.st_mode) and info.st_size <= 8 * 1024 * 1024:
+                    files[name] = (hashlib.sha256(path.read_bytes()).hexdigest(), stat.S_IMODE(info.st_mode), info.st_uid)
+            except (FileNotFoundError, NotADirectoryError):
+                pass
+            if len(files) + len(links) > 5000:
                 raise ValueError("protected baseline exceeds file limit")
-            if path.is_symlink() or not path.is_file():
-                continue
-            info = path.stat()
-            if info.st_size > 8 * 1024 * 1024:
-                continue
-            files[str(path)] = (
-                hashlib.sha256(path.read_bytes()).hexdigest(),
-                stat.S_IMODE(info.st_mode),
-                info.st_uid,
-            )
     if update:
+        count = len(files) + len(links)
         with store.connect() as c:
             c.execute("DELETE FROM baseline")
             c.executemany("INSERT INTO baseline VALUES(?,?,?,?)", [(p, *v) for p, v in files.items()])
+            c.execute(
+                "INSERT INTO state VALUES('baseline_links',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (json.dumps(links),),
+            )
+            c.execute("DELETE FROM state WHERE key='baseline_pending_links'")
         store.record(
-            "ALLCLEAR", "Operator approved integrity baseline", evidence={"condition": f"{len(files)} files"}
+            "ALLCLEAR", "Operator approved integrity baseline", evidence={"condition": f"{count} files"}
         )
         store.set("integrity_changes", {})
-        return {"approved_files": len(files)}
+        return {"approved_files": count}
     with store.connect() as c:
+        c.execute("BEGIN IMMEDIATE")
         previous = {
             row["path"]: (row["sha256"], row["mode"], row["uid"])
             for row in c.execute("SELECT * FROM baseline")
         }
-    if not previous:
-        return {"state": "baseline approval required", "changes": []}
-    changes = [p for p in previous.keys() | files.keys() if previous.get(p) != files.get(p)]
+        approved_links = c.execute("SELECT value FROM state WHERE key='baseline_links'").fetchone()
+        if not previous and approved_links is None:
+            return {"state": "baseline approval required", "changes": []}
+        pending = set()
+        pending_links = {}
+        previous_links = {}
+        if approved_links is None:
+            pending_links = store.get("baseline_pending_links", connection=c)
+            if pending_links is None:
+                pending_links = link_values
+                pending_paths = sorted(pending_links)
+                if pending_paths:
+                    sample = ", ".join(json.dumps(path)[:140] for path in pending_paths[:5])
+                    store.record(
+                        "RAVEN",
+                        f"{len(pending_paths)} existing symbolic links need baseline approval. Paths include {sample}",
+                        connection=c,
+                    )
+                store.set("baseline_pending_links", pending_links, connection=c)
+            elif isinstance(pending_links, list):
+                # The old list proves the notice ran, but has no values to compare.
+                pending_links = dict.fromkeys(pending_links)
+            pending = {p for p in pending_links.keys() & link_values.keys() if pending_links[p] == link_values[p]}
+        else:
+            previous_links = {p: tuple(v) for p, v in json.loads(approved_links[0]).items()}
+    changes = {p for p in previous.keys() | files.keys() if previous.get(p) != files.get(p)}
+    changes.update(p for p in (previous_links.keys() | links.keys()) - pending if previous_links.get(p) != links.get(p))
+    changes.update(pending_links.keys() - pending)
     already = store.get("integrity_changes", {})
     current = {}
     for p in changes:
-        signature = str(files.get(p, "missing"))
+        file_value = files.get(p)
+        link_value = (None, *links[p]) if p in links and p not in pending else None
+        if link_value and p in pending_links:
+            link_value = (None, *link_values[p])
+        signature = str((file_value, link_value) if file_value and link_value else file_value or link_value or "missing")
         current[p] = signature
         if already.get(p) != signature:
             name = "ANCHOR" if "/ssh/" in p or "sudoers" in p else "RAVEN" if "/systemd/" in p else "FORGE"
+            evidence = {"path": p}
+            digest = file_value[0] if file_value else None if link_value else "missing"
+            if digest is not None:
+                evidence["sha256"] = digest
             store.record(
                 name,
                 "Protected configuration differs from approved baseline; legitimacy unconfirmed",
-                evidence={"path": p, "sha256": files.get(p, ("missing",))[0]},
+                evidence=evidence,
             )
     store.set("integrity_changes", current)
+    changes = sorted(pending.union(changes))
     return {"state": "changed" if changes else "matches", "changes": changes[:100]}
 
 
