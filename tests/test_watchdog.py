@@ -3,7 +3,9 @@ from pathlib import Path
 from types import SimpleNamespace
 import time
 
-from qsuite import watchdog
+import httpx
+
+from qsuite import watchdog, watchdog_news
 
 
 def prepare(settings, tmp_path, monkeypatch, state="active", enabled="enabled", heartbeat=True):
@@ -91,3 +93,38 @@ def test_watchdog_deduplicates_unchanged_alert(settings, tmp_path, monkeypatch, 
     assert capsys.readouterr().out == ""
     saved = json.loads((directory / "state.json").read_text())
     assert saved["condition"].startswith("qsecurity inactive")
+
+
+def test_watchdog_keeps_retrying_an_undelivered_alert(settings, tmp_path, monkeypatch):
+    directory = prepare(settings, tmp_path, monkeypatch, state="inactive", heartbeat=False)
+    url = "https://discord.com/api/webhooks/123456789012345678/" + "fixture-secret-" * 5
+    policy = SimpleNamespace(l3_plus_mentions_everyone=False)
+    monkeypatch.setattr(watchdog_news, "channel", lambda s: (url, policy))
+    statuses, client_class = [], httpx.Client
+
+    def respond(request):
+        statuses.append(503 if not statuses else 200)
+        return httpx.Response(statuses[-1])
+
+    monkeypatch.setattr(
+        watchdog.httpx, "Client", lambda **kw: client_class(**kw, transport=httpx.MockTransport(respond))
+    )
+    condition = watchdog.check(settings, state_dir=directory)["state"]
+    path = directory / "state.json"
+    # State written by 1.1.0 after it gave up.
+    stuck = {"condition": condition, "delivered": False, "attempts": 8, "next_attempt": 0}
+    statuses[:] = []
+    watchdog.atomic(path, stuck)
+    assert not watchdog.check(settings, state_dir=directory)["delivered"]
+    saved = json.loads(path.read_text())
+    assert saved["attempts"] == 7 and 0 < saved["next_attempt"] - time.time() <= 3600
+    watchdog.atomic(path, saved | {"next_attempt": 0})
+    assert watchdog.check(settings, state_dir=directory)["delivered"]
+    for damaged in (
+        [],
+        stuck | {"attempts": "8", "next_attempt": "soon", "delivered": "false"},
+        stuck | {"attempts": 10**9, "next_attempt": float("inf")},
+        stuck | {"attempts": -5, "next_attempt": float("nan")},
+    ):
+        watchdog.atomic(path, damaged)
+        assert watchdog.check(settings, state_dir=directory)["delivered"]

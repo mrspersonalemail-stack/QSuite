@@ -95,6 +95,8 @@ def check(settings, *, state_dir=STATE_DIR):
         previous = json.loads(previous_path.read_text())
     except (ValueError, OSError):
         previous = {}
+    if not isinstance(previous, dict):
+        previous = {}
     maintenance = state_dir / "maintenance.json"
     if maintenance.is_file() and not maintenance.is_symlink():
         info = maintenance.stat()
@@ -156,8 +158,13 @@ def check(settings, *, state_dir=STATE_DIR):
     healthy = condition == "healthy"
     changed = condition != previous.get("condition")
     attempts = 0 if changed else previous.get("attempts", 0)
-    delivered = False if changed else previous.get("delivered", False)
+    delivered = False if changed else previous.get("delivered") is True
     next_attempt = 0 if changed else previous.get("next_attempt", 0)
+    # 30 * 2**7 already exceeds the one hour ceiling, so the counter stops there.
+    attempts = max(0, min(attempts, 7)) if isinstance(attempts, int) else 0
+    # A damaged or far-future time (including NaN) must not silence the alert.
+    if not isinstance(next_attempt, (int, float)) or not 0 <= next_attempt <= time.time() + 3600:
+        next_attempt = 0
     secret = Path(settings.secret_dir) / "security-webhook"
     private_channel = None
     try:
@@ -171,7 +178,7 @@ def check(settings, *, state_dir=STATE_DIR):
     configured = secret.is_file() and not secret.is_symlink()
     configured = configured or bool(private_channel)
     attempted = False
-    if not healthy and not delivered and configured and attempts < 8 and time.time() >= next_attempt:
+    if not healthy and not delivered and configured and time.time() >= next_attempt:
         info = secret.stat() if secret.exists() else None
         if private_channel or info and info.st_uid == 0 and not info.st_mode & 0o077 and info.st_size <= 1024:
             url = private_channel[0] if private_channel else secret.read_text().strip()
@@ -191,7 +198,7 @@ def check(settings, *, state_dir=STATE_DIR):
                             delivered = response.status_code in {200, 204}
                 except httpx.HTTPError:
                     delivered = False
-                attempts += 1
+                attempts = min(attempts + 1, 7)
                 next_attempt = int(time.time()) + min(3600, 30 * 2**attempts)
     if changed or attempted:
         print(
