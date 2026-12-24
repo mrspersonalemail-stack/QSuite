@@ -273,3 +273,27 @@ def test_helper_client_authenticates_server_before_sending(settings, monkeypatch
     peer.uid = 0
     assert helper.request(settings, "status") == {"forged": True}
     assert peer.sent
+
+
+def test_offsite_status_rejects_oversized_and_unsafe_content(settings, tmp_path):
+    import os
+    from qsuite.helper import backups
+
+    status = tmp_path / "offsite"
+    settings = settings.model_copy(update={"integration": settings.integration.model_copy(update={"backup_root": str(tmp_path), "offsite_status": str(status)})})
+    status.write_bytes(b"now\tPASS" + b" " * 10000)
+    assert backups(settings)["offsite"] == {"state": "unknown"}
+    for content in (b"now\tPASS", b"now\tFAIL", b"now\tRUNNING"):
+        status.write_bytes(content)
+        assert backups(settings)["offsite"]["state"] == content.decode().split("\t")[1]
+    for content in (b"\xff", b"bad", b"\tPASS"):
+        status.write_bytes(content)
+        assert backups(settings)["offsite"] == {"state": "unknown"}
+    status.unlink()
+    valid = tmp_path / "valid-status"
+    valid.write_bytes(b"now\tPASS")
+    status.symlink_to(valid)
+    assert backups(settings)["offsite"] == {"state": "unknown"}
+    status.unlink()
+    os.mkfifo(status)
+    assert backups(settings)["offsite"] == {"state": "unknown"}

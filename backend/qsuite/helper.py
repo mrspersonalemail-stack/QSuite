@@ -15,6 +15,7 @@ import selectors
 import signal
 import socket
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
@@ -120,10 +121,15 @@ def backups(settings: Settings):
     offsite = {"state": "unknown"}
     if settings.integration.offsite_status:
         try:
-            raw = Path(settings.integration.offsite_status).read_text()[:128].strip().split("\t")
-            if len(raw) == 2 and raw[1] in {"PASS", "FAIL", "RUNNING"}:
-                offsite = {"state": raw[1], "timestamp": raw[0]}
-        except OSError:
+            descriptor = os.open(settings.integration.offsite_status, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            with os.fdopen(descriptor, "rb") as stream:
+                if stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    content = stream.read(129)
+                    if len(content) <= 128:
+                        raw = content.decode("utf-8").strip().split("\t")
+                        if len(raw) == 2 and raw[0] and raw[1] in {"PASS", "FAIL", "RUNNING"}:
+                            offsite = {"state": raw[1], "timestamp": raw[0]}
+        except (OSError, UnicodeError):
             pass
     return {
         "configured": True,

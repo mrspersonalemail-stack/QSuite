@@ -50,3 +50,7 @@ power-loss risks; use a UPS and separately stored copies. They cannot repair fau
 hardware or guarantee world integrity.
 
 [Recovery concepts](disaster-recovery.md) · [Upgrading](upgrading.md)
+
+The optional offsite status marker must be a regular file, not a symlink, with
+at most 128 UTF-8 bytes containing a nonempty timestamp, a tab, and PASS, FAIL
+or RUNNING. Oversized, malformed and unavailable markers show unknown status.
