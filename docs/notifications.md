@@ -26,7 +26,9 @@ Tests are explicitly labelled TEST and do not create real containment actions.
 L2 testing requires a configured administrator target.
 
 The native outbox makes bounded attempts, uses exponential delays and honors
-bounded rate-limit delays. Delivery is at-least-once: a crash after Discord accepts
+rate-limit delays of up to one hour. A rate limit (HTTP 429) costs no attempt and holds
+that channel (both, if Discord marks the limit global) until the retry time. Higher
+levels are sent first; each hour of waiting counts as one level. Delivery is at-least-once: a crash after Discord accepts
 a message can cause a duplicate. Health exposes queued/retry/failed/unconfigured
 states without credentials. Configure first, then use the Owner's test/retry tools.
 Network tests should use fake transports, never a production webhook.

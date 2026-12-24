@@ -1,4 +1,5 @@
 import json
+import time
 
 from cryptography.fernet import Fernet
 import httpx
@@ -118,7 +119,7 @@ def test_rate_limit_and_success_delivery(news):
     transport = httpx.MockTransport(lambda r: httpx.Response(429, headers={"Retry-After": "999999"}))
     now = news.db.rows("SELECT next_attempt FROM news_delivery")[0]["next_attempt"]
     news.deliver(transport=transport, now=now)
-    assert news.db.rows("SELECT next_attempt FROM news_delivery")[0]["next_attempt"] == now + 600
+    assert news.db.rows("SELECT next_attempt FROM news_delivery")[0]["next_attempt"] == now + 3600
     seen = []
 
     def delivered(request):
@@ -126,7 +127,7 @@ def test_rate_limit_and_success_delivery(news):
         assert request.url.params.get("wait") == "true"
         return httpx.Response(200, json={"id": "fixture"})
 
-    news.deliver(transport=httpx.MockTransport(delivered), now=now + 600)
+    news.deliver(transport=httpx.MockTransport(delivered), now=now + 3600)
     assert "🧪 TEST" in seen[0]["embeds"][0]["title"]
     assert news.db.rows("SELECT state FROM news_delivery")[0]["state"] == "delivered"
 
@@ -162,3 +163,128 @@ def test_unconfigured_event_later_delivers_and_deduplicates(news):
 def test_private_package_cannot_relabel_its_events_as_community(news):
     with pytest.raises(ValueError, match="producer"):
         news.emit("community.announcement", "Generic heading", "Private internal account activity", package="qsecurity")
+
+
+def test_rate_limit_costs_no_attempt_and_critical_alerts_go_first(news):
+    base = "https://discord.com/api/webhooks/123456789012345678/"
+    news.configure("member", secret=base + "member-secret--" * 5)
+    news.configure("admin", secret=base + "fixture-secret-" * 5)
+    for number in range(6):
+        news.emit("security.event", f"low {number}", "Routine", level=1)
+    news.emit("security.event", "critical", "Act now", level=4)
+    news.emit("community.announcement", "Notice", "Hello", package="qwebhook")
+    now = int(time.time()) + 1
+    seen, headers = [], {"Retry-After": "nan"}
+
+    def respond(request):
+        payload = json.loads(request.content)
+        seen.append(payload["username"].rsplit(" ", 2)[-2] + " " + payload["embeds"][0]["title"].rsplit(" ", 1)[-1])
+        return httpx.Response(429, headers=headers) if "Admin" in payload["username"] else httpx.Response(200)
+
+    transport = httpx.MockTransport(respond)
+    for _ in range(8):
+        news.deliver(transport=transport, now=now)
+        now += 600
+    critical = news.db.rows(
+        "SELECT d.* FROM news_delivery d JOIN news_events e ON e.id=d.event_id WHERE e.title='critical'"
+    )[0]
+    assert (critical["state"], critical["attempts"]) == ("retry", 0)
+    # One admin request per rate limit window, the critical one first.
+    assert [title for title in seen if title.startswith("Admin")] == ["Admin critical"] * 8
+    assert seen.count("Member Notice") == 1
+
+    # Low rows eventually outrank newer severe ones.
+    with news.db.connect() as c:
+        c.execute("UPDATE news_events SET ts=ts-18001 WHERE title='low 0'")
+    seen.clear()
+    news.deliver(transport=transport, now=now)
+    assert seen == ["Admin 0"]
+
+    # A global limit holds the other channel too.
+    news.emit("community.announcement", "Second", "Hello", package="qwebhook")
+    headers = {"Retry-After": "-5", "X-RateLimit-Global": "true"}
+    seen.clear()
+    news.deliver(transport=transport, now=now + 600)
+    assert seen == ["Admin 0"]
+    news.deliver(transport=transport, now=now + 601)
+    assert seen == ["Admin 0"]
+
+
+def test_rate_limit_hold_covers_later_and_retried_rows(news):
+    base = "https://discord.com/api/webhooks/123456789012345678/"
+    news.configure("member", secret=base + "member-secret--" * 5)
+    news.configure("admin", secret=base + "fixture-secret-" * 5)
+    old = news.emit("security.event", "Old", "Failed earlier", level=1)
+    with news.db.connect() as c:
+        c.execute("UPDATE news_delivery SET state='failed',attempts=5")
+    news.emit("security.event", "First", "Limited", level=1)
+    now = int(time.time()) + 1
+    seen, status = [], 429
+
+    def respond(request):
+        seen.append(json.loads(request.content)["username"])
+        return httpx.Response(status, headers={"Retry-After": "300"})
+
+    transport = httpx.MockTransport(respond)
+    news.deliver(transport=transport, now=now)
+    assert len(seen) == 1
+    later = news.emit("security.event", "Later", "New during hold", level=4)
+    with news.db.connect() as c:  # What the manual retry endpoint does.
+        c.execute("UPDATE news_delivery SET state='queued',attempts=0,next_attempt=? WHERE event_id=?", (now, old))
+    news.emit("community.announcement", "Other", "Member News continues", package="qwebhook")
+    status = 200
+    seen.clear()
+    news.deliver(transport=transport, now=now + 299)
+    assert seen == ["QSuite · Member News"]
+    states = news.db.rows("SELECT state FROM news_delivery WHERE event_id IN (?,?)", (old, later))
+    assert [row["state"] for row in states] == ["queued", "queued"]
+    seen.clear()
+    news.deliver(transport=transport, now=now + 300)
+    assert seen == ["QSuite · Admin News"] * 3
+
+    # A shorter limit keeps a live hold; an absurd or damaged one silences nothing.
+    def hold(value=None):
+        if value is not None:
+            with news.db.connect() as c:
+                c.execute("UPDATE configuration SET value=? WHERE key='news.hold.admin'", (value,))
+        return news.db.rows("SELECT value FROM configuration WHERE key='news.hold.admin'")
+
+    for value in (str(now + 99999), "soon", "inf"):
+        hold(value)
+        news.emit("security.event", "Again", "Still delivered", level=1)
+        seen.clear()
+        news.deliver(transport=transport, now=now + 1000)
+        assert seen == ["QSuite · Admin News"]
+    hold(str(now + 99999))
+    status = 429
+    news.emit("security.event", "Limit", "Replaces the damaged hold", level=1)
+    news.deliver(transport=transport, now=now + 1000)
+    assert hold()[0]["value"] == str(now + 1300)
+    news.configure("admin", secret=base + "replaced-secret" * 5)
+    assert not hold()
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("20.2", 21),
+        ("1200", 1200),
+        ("1e300", 3600),
+        (None, 15),
+        ("soon", 15),
+        ("-5", 15),
+        ("nan", 15),
+        ("inf", 15),
+        ("-inf", 15),
+        ("Wed, 21 Oct 2026 07:28:00 GMT", 15),
+    ],
+)
+def test_retry_after_values(news, value, expected):
+    news.configure(
+        "admin", secret="https://discord.com/api/webhooks/123456789012345678/" + "fixture-secret-" * 5
+    )
+    news.emit("security.event", "Limited", "Retry-After handling", level=1)
+    headers = {} if value is None else {"Retry-After": value}
+    now = int(time.time()) + 1
+    news.deliver(transport=httpx.MockTransport(lambda r: httpx.Response(429, headers=headers)), now=now)
+    assert news.db.rows("SELECT next_attempt FROM news_delivery")[0]["next_attempt"] == now + expected

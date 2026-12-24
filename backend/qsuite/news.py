@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import datetime as dt
 import json
 import ipaddress
+import math
 import re
 import time
 import uuid
@@ -168,6 +169,7 @@ class NewsStore:
                     "INSERT INTO configuration VALUES(?,?,1) ON CONFLICT(key) DO UPDATE SET value=excluded.value,revision=revision+1",
                     ("news.secret." + channel, encrypted),
                 )
+                c.execute("DELETE FROM configuration WHERE key=?", ("news.hold." + channel,))
                 c.execute(
                     "UPDATE news_delivery SET state='queued',next_attempt=? WHERE channel=? AND state='unconfigured'",
                     (int(time.time()), channel),
@@ -417,11 +419,19 @@ class NewsStore:
     def deliver(self, *, transport=None, now=None):
         now = int(time.time()) if now is None else now
         # One bounded worker; crash after send may cause duplicate delivery (at-least-once).
-        rows = self.db.rows(
-            "SELECT d.id AS delivery_id,d.channel,d.attempts,e.* FROM news_delivery d JOIN news_events e ON e.id=d.event_id WHERE d.state IN ('queued','retry') AND d.next_attempt<=? ORDER BY d.rowid LIMIT 4",
-            (now,),
-        )
-        for row in rows:
+        # Highest level first; each hour of age counts as one level, so new events
+        # stop overtaking a row once it is 5 hours older than them.
+        # One row per query: a held channel drops out and cannot use up the batch.
+        # A hold further ahead than the longest delay is damaged or predates a clock step.
+        for _ in range(4):
+            rows = self.db.rows(
+                "SELECT d.id AS delivery_id,d.channel,d.attempts,e.* FROM news_delivery d JOIN news_events e ON e.id=d.event_id WHERE d.state IN ('queued','retry') AND d.next_attempt<=? AND NOT EXISTS (SELECT 1 FROM configuration h WHERE h.key='news.hold.'||d.channel AND CAST(h.value AS INTEGER) BETWEEN ? AND ?) ORDER BY e.ts-e.level*3600,d.rowid LIMIT 1",
+                (now, now + 1, now + 3600),
+            )
+            if not rows:
+                break
+            row = rows[0]
+            rate_limited = False
             row["attempts"] = max(0, min(5, row["attempts"]))
             state, error, delivered, delay = "retry", None, None, min(600, 15 * 2 ** row["attempts"])
             try:
@@ -441,22 +451,31 @@ class NewsStore:
                     else:
                         error = "Discord HTTP " + str(status)
                         if status == 429:
+                            rate_limited = True
                             try:
-                                delay = max(
-                                    delay,
-                                    min(600, max(1, int(float(headers.get("retry-after", delay))))),
-                                )
+                                wait = math.ceil(float(headers.get("retry-after", 0)))
+                                delay = max(delay, min(3600, wait))
                             except (ValueError, OverflowError):
                                 pass
                         if 400 <= status < 500 and status != 429:
                             state = "failed"
             except Exception:
                 error = "Delivery unavailable"
-            attempts = row["attempts"] + 1
-            if state == "retry" and attempts >= 5:
+            # A rate limit says nothing about this message, so it costs no attempt.
+            attempts = row["attempts"] + (not rate_limited)
+            if state == "retry" and attempts >= 5 and not rate_limited:
                 state = "failed"
             with self.db.connect() as c:
                 c.execute(
                     "UPDATE news_delivery SET state=?,attempts=?,next_attempt=?,delivered=?,error=? WHERE id=?",
                     (state, attempts, now + delay, delivered, error, row["delivery_id"]),
                 )
+                if rate_limited:
+                    held = {row["channel"]}
+                    if headers.get("x-ratelimit-global") == "true":
+                        held = {"member", "admin"}
+                    # Never shorten a live hold; replace a damaged one.
+                    c.executemany(
+                        "INSERT INTO configuration VALUES(?,?,1) ON CONFLICT(key) DO UPDATE SET value=excluded.value,revision=revision+1 WHERE CAST(value AS INTEGER)<CAST(excluded.value AS INTEGER) OR CAST(value AS INTEGER)>?",
+                        [("news.hold." + channel, str(now + delay), now + 3600) for channel in held],
+                    )
