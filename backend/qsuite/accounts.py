@@ -155,10 +155,26 @@ def routes(app, db, auth, session, permission, source):
                 raise HTTPException(404, "account not found")
             manageable(actor, user)
             c.execute(
-                "UPDATE users SET password=?,must_change=? WHERE id=?", (hashed, body.must_change, identifier)
+                "UPDATE users SET password=?,must_change=?,totp_pending=NULL WHERE id=?", (hashed, body.must_change, identifier)
             )
             auth.revoke_user(c, identifier)
         db.audit(actor["username"], source(request), "password.reset", "success", user["username"])
+        return {"reset": True, "sessions_revoked": True}
+
+    @app.post("/api/v1/users/{identifier}/mfa/reset")
+    def reset_mfa(identifier: int, request: Request, actor=Depends(permission("users.manage", fresh=True))):
+        auth.fresh(actor)
+        if actor["role"] != "owner" or identifier == actor["user_id"]:
+            raise HTTPException(403, "Owner may only reset another account's MFA")
+        with db.connect() as c:
+            c.execute("BEGIN IMMEDIATE")
+            user = c.execute("SELECT username FROM users WHERE id=?", (identifier,)).fetchone()
+            if not user:
+                raise HTTPException(404, "account not found")
+            c.execute("UPDATE users SET totp=NULL,totp_pending=NULL,totp_last=-1 WHERE id=?", (identifier,))
+            c.execute("DELETE FROM recovery WHERE user_id=?", (identifier,))
+            auth.revoke_user(c, identifier)
+        db.audit(actor["username"], source(request), "mfa.reset", "success", user["username"])
         return {"reset": True, "sessions_revoked": True}
 
     @app.post("/api/v1/auth/password")

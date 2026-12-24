@@ -81,3 +81,9 @@ confirmation rate limits and redacted diagnostic output. The production policy
 is fixed; the RFC tests do not expose alternative algorithms through the API.
 
 [PyOTP documentation](https://pyauth.github.io/pyotp/) · [Security](security.md)
+
+Accounts with a temporary password must change it before enrolling 2FA, including
+when 2FA is required. Password resets discard pending enrollment and preserve
+confirmed 2FA. A recently authenticated Owner can reset another account's 2FA
+from Accounts & access. This clears recovery codes and revokes sessions without
+changing the password; Owners cannot reset their own 2FA this way.

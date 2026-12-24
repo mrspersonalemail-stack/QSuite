@@ -289,3 +289,59 @@ def test_old_secret_snapshot_cannot_consume_new_active_factor(app, clock):
         c.execute('UPDATE users SET totp=?', (replacement,))
     assert not auth._second_factor(old, authenticator(REFERENCE_SECRET).at(clock[0]))
     assert pending(app)['totp_last'] == -1
+
+
+def test_temporary_password_mfa_order_and_owner_reset(app):
+    from fastapi import HTTPException
+    from starlette.requests import Request
+    from qsuite.accounts import PasswordReset
+    from qsuite.auth import AuthError
+
+    auth, db = app.state.auth, app.state.db
+    request = Request({"type": "http", "client": ("LOCAL", 1), "headers": []})
+    def endpoint(path):
+        return next(r.endpoint for r in app.routes if getattr(r, "path", None) == path)
+    auth.create_user("temporary", PASSWORD, "helper", must_change=True, mfa_required=True)
+    token, _ = auth.login("temporary", PASSWORD, None, "LOCAL")
+    actor = auth.session(token)
+    for action in (lambda: auth.enroll(actor), lambda: auth.confirm_enrollment(actor, "000000")):
+        with pytest.raises(AuthError, match="change password"):
+            action()
+    auth.password_change(actor, PASSWORD, PASSWORD + "new", None, "LOCAL")
+    token, _ = auth.login("temporary", PASSWORD + "new", None, "LOCAL")
+    actor = auth.session(token)
+    assert actor["mfa_required"] and not actor["must_change"]
+    uri = auth.enroll(actor)
+    owner_token, _ = auth.login("owner", PASSWORD, None, "OWNER")
+    owner = auth.session(owner_token)
+    reset = endpoint("/api/v1/users/{identifier}/password")
+    reset(actor["user_id"], PasswordReset(password=PASSWORD), request, owner)
+    user = db.rows("SELECT * FROM users WHERE id=?", (actor["user_id"],))[0]
+    assert user["totp_pending"] is None
+    # A reset must preserve confirmed MFA, while the separate owner action clears it.
+    encrypted = auth.cipher.encrypt(pyotp.parse_uri(uri).secret.encode()).decode()
+    with db.connect() as c:
+        c.execute("UPDATE users SET totp=?,must_change=0 WHERE id=?", (encrypted, actor["user_id"]))
+        c.execute("INSERT INTO recovery(user_id,code_hash) VALUES(?, 'test-code')", (actor["user_id"],))
+    reset(actor["user_id"], PasswordReset(password=PASSWORD), request, owner)
+    assert db.rows("SELECT totp FROM users WHERE id=?", (actor["user_id"],))[0]["totp"] == encrypted
+    mfa_reset = endpoint("/api/v1/users/{identifier}/mfa/reset")
+    for denied in (owner | {"role": "admin"}, owner | {"fresh_until": 0}):
+        with pytest.raises((AuthError, HTTPException)):
+            mfa_reset(actor["user_id"], request, denied)
+    with pytest.raises(HTTPException):
+        mfa_reset(owner["user_id"], request, owner)
+    live_token, _ = auth.login("temporary", PASSWORD, pyotp.parse_uri(uri).now(), "TEMPORARY")
+    assert auth.session(live_token)["mfa"]
+    before = db.rows("SELECT password FROM users WHERE id=?", (actor["user_id"],))[0]
+    mfa_reset(actor["user_id"], request, owner)
+    user = db.rows("SELECT * FROM users WHERE id=?", (actor["user_id"],))[0]
+    assert user["password"] == before["password"] and user["must_change"]
+    assert user["totp"] is None and user["totp_pending"] is None and user["totp_last"] == -1
+    assert not db.rows("SELECT * FROM recovery WHERE user_id=?", (actor["user_id"],))
+    assert not db.rows("SELECT * FROM sessions WHERE user_id=?", (actor["user_id"],))
+    assert db.rows("SELECT object FROM audit WHERE action='mfa.reset'")[0]["object"] == "temporary"
+    from pathlib import Path
+    ui = (Path(__file__).parents[1] / "backend/qsuite/web/center.js").read_text()
+    assert "Reset 2FA" not in ui.split("pages.packages=", 1)[1].split("pages.users=", 1)[0]
+    assert "if(!actor.must_change&&!actor.mfa)totpEnrollment(n);" in ui

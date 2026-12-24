@@ -210,14 +210,14 @@ pages.notifications=async()=>{
 
 async function accountSecurity(n){
   if(actor.must_change)n.append(el("p","You must change your password before using other tools.","callout"));
-  if(actor.mfa_required&&!actor.mfa)n.append(el("p","Your account requires 2FA. Enroll below to unlock your assigned tools.","callout"));
+  if(!actor.must_change&&actor.mfa_required&&!actor.mfa)n.append(el("p","Your account requires 2FA. Enroll below to unlock your assigned tools.","callout"));
   const form=el("form"),old=field("Current password","password"),next=field("New password · 10–256 characters","password"),repeat=field("Confirm new password","password"),otp=field("2FA or recovery code, if enrolled");
   old.input.autocomplete="current-password";next.input.autocomplete=repeat.input.autocomplete="new-password";
   for(const f of [old,next,repeat]){f.input.required=true;f.input.maxLength=256;}next.input.minLength=repeat.input.minLength=10;
   const submit=el("button","Change password");submit.type="submit";form.append(old.wrap,next.wrap,repeat.wrap,otp.wrap,submit);
   form.onsubmit=async e=>{e.preventDefault();if(next.input.value!==repeat.input.value){notice("New passwords do not match.","error");return;}try{await api("auth/password","POST",{current_password:old.input.value,new_password:next.input.value,otp:otp.input.value||null});form.reset();showLogin();notice("Password changed. All sessions revoked. Sign in with your new password.","success");}catch(error){notice(error.message,"error");}};
   const password=el("details",undefined,"accordion");password.append(el("summary","Change your password"),form);password.open=!!actor.must_change;n.append(password);
-  if(!actor.mfa)totpEnrollment(n);
+  if(!actor.must_change&&!actor.mfa)totpEnrollment(n);
   const {sessions}=await api("auth/sessions"),sessionCard=card("Your active sessions");
   sessions.forEach(s=>{const r=row(date(s.created),"Seen "+date(s.last_seen));r.append(button("Revoke",async()=>{await fresh();await api("auth/sessions/"+s.identifier+"/revoke","POST",{});showShell().catch(()=>showLogin());}));sessionCard.append(r);});sessionCard.append(button("Revoke all my sessions",async()=>{if(!await confirmAction("Sign out everywhere","Revoke all your QSuite sessions, including this one?"))return;await fresh();await api("auth/sessions/revoke","POST",{});showLogin();}));n.append(sessionCard);
 }
@@ -235,6 +235,7 @@ pages.users=async()=>{
   const [{users},{roles,catalogue}]=await Promise.all([api("users"),api("roles")]),root=el("div"),c=card("Accounts & access");
   for(const u of users){const entry=el("details",undefined,"accordion"),summary=el("summary",u.username+" · "+u.role.replaceAll("_"," ")+" · "+(u.enabled?"Enabled":"Disabled"));entry.append(summary,row("Last login",date(u.last_login)),row("2FA",u.mfa?"Enabled":u.mfa_required?"Required, not enrolled":"Not enrolled"),row("Expires",u.expires?date(u.expires):"Never"));
     const actions=el("div",undefined,"actions");
+    if(actor.role==="owner"&&u.username!==actor.username)actions.append(button("Reset 2FA",async()=>{if(!await confirmAction("Reset account 2FA","Clear 2FA and recovery codes for "+u.username+" and revoke its sessions? The password stays the same."))return;await fresh();await api("users/"+u.id+"/mfa/reset","POST",{});notice("2FA reset; sessions revoked.","success");render();}));
     if(can("users.manage")){actions.append(button(u.enabled?"Disable":"Enable",async()=>{if(!await confirmAction("Change account access",(u.enabled?"Disable ":"Enable ")+u.username+" and revoke its sessions?"))return;await fresh();await api("users/"+u.id,"PATCH",{enabled:!u.enabled});notice("Account updated.","success");render();}),button("Reset password",()=>passwordReset(u.id,u.username)),button("Revoke sessions",async()=>{await fresh();await api("users/"+u.id+"/sessions/revoke","POST",{});notice("Sessions revoked.","success");}));
       const role=selectField("Role",roles.map(r=>[r.name,r.label]),u.role),required=toggle("Require 2FA",!!u.mfa_required),mustChange=toggle("Require password change",!!u.must_change),expiration=field("Expiration · blank for never","datetime-local",u.expires?new Date(u.expires*1000-new Date(u.expires*1000).getTimezoneOffset()*60000).toISOString().slice(0,16):"");entry.append(role.wrap,required.wrap,mustChange.wrap,expiration.wrap,button("Save account policy",async()=>{await fresh();await api("users/"+u.id,"PATCH",{role:role.input.value,mfa_required:required.input.checked,must_change:mustChange.input.checked,expires:expiration.input.value?Math.floor(new Date(expiration.input.value).getTime()/1000):null});notice("Account policy saved; sessions revoked.","success");render();}));
     }

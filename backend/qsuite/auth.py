@@ -233,7 +233,9 @@ class Auth:
             raise AuthError("2FA already enabled")
         with self.db.connect() as c:
             c.execute("BEGIN IMMEDIATE")
-            user = c.execute("SELECT totp,totp_pending FROM users WHERE id=?", (session["user_id"],)).fetchone()
+            user = c.execute("SELECT totp,totp_pending,must_change FROM users WHERE id=?", (session["user_id"],)).fetchone()
+            if user and user["must_change"]:
+                raise AuthError("change password before enrolling 2FA")
             if not user or user["totp"]:
                 raise AuthError("2FA already enabled")
             # Retries, multiple tabs and concurrent requests must show the same
@@ -257,8 +259,10 @@ class Auth:
         with self.db.connect() as c:
             c.execute("BEGIN IMMEDIATE")
             user = c.execute(
-                "SELECT totp_pending,totp FROM users WHERE id=?", (session["user_id"],)
+                "SELECT totp_pending,totp,must_change FROM users WHERE id=?", (session["user_id"],)
             ).fetchone()
+            if user and user["must_change"]:
+                raise AuthError("change password before enrolling 2FA")
             if not user or not user["totp_pending"] or user["totp"]:
                 raise AuthError("no pending enrollment")
             secret = self.cipher.decrypt(user["totp_pending"].encode()).decode()
