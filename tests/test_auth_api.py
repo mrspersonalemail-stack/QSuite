@@ -271,3 +271,37 @@ def test_no_arbitrary_execution_endpoint(client):
         ).status_code
         == 404
     )
+
+
+def test_success_refunds_only_its_rate_limit_attempt(app):
+    from concurrent.futures import ThreadPoolExecutor
+    from qsuite.auth import AuthError
+
+    auth, db = app.state.auth, app.state.db
+    for _ in range(3):
+        with pytest.raises(AuthError):
+            auth.verify("missing", "wrong", None, "shared")
+    token, _ = auth.login("owner", PASSWORD, None, "shared")
+    actor = auth.session(token)
+    auth.reauthenticate(actor, PASSWORD, None, "shared")
+    assert db.rows("SELECT count FROM login_limits WHERE bucket='shared'")[0]["count"] == 3
+    # Concurrent successful reservations must not erase a concurrent failure.
+    def attempt(success):
+        try:
+            auth.verify("owner" if success else "missing", PASSWORD, None, "shared")
+        except AuthError:
+            assert not success
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(attempt, [True, False]))
+    assert db.rows("SELECT count FROM login_limits WHERE bucket='shared'")[0]["count"] == 4
+    for _ in range(6):
+        with pytest.raises(AuthError):
+            auth.verify("missing", "wrong", None, "shared")
+    with pytest.raises(AuthError, match="rate limited"):
+        auth.verify("owner", PASSWORD, None, "shared")
+    uri = auth.enroll(actor)
+    codes = auth.confirm_enrollment(actor, pyotp.parse_uri(uri).now())
+    with pytest.raises(AuthError):
+        auth.verify("owner", PASSWORD, None, "factor")
+    auth.verify("owner", PASSWORD, codes[0], "factor")
+    assert db.rows("SELECT count FROM login_limits WHERE bucket='factor'")[0]["count"] == 1

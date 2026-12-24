@@ -76,8 +76,14 @@ class Auth:
                 (source, count, reset, count, reset),
             )
 
+        return reset
+
+    def refund_attempt(self, source, reset):
+        with self.db.connect() as c:
+            c.execute("UPDATE login_limits SET count=count-1 WHERE bucket=? AND reset=? AND count>0", (source, reset))
+
     def verify(self, username: str, password: str, otp: str | None, source: str):
-        self.allow_attempt(source)
+        attempt = self.allow_attempt(source)
         with self.db.connect() as c:
             row = c.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
         hashed = row["password"] if row else DUMMY
@@ -103,7 +109,8 @@ class Auth:
                 updated = c.execute("UPDATE users SET password=? WHERE id=? AND password=?", (new_hash, row["id"], hashed))
                 if updated.rowcount != 1:
                     raise AuthError("credentials changed; sign in again")
-            return dict(row) | {"password": new_hash}
+            row = dict(row) | {"password": new_hash}
+        self.refund_attempt(source, attempt)
         return dict(row)
 
     def _second_factor(self, user: dict, value: str):
